@@ -84,7 +84,7 @@ It reads the entry's structured fields, never its text:
 
 - `apiError == "usage_limit_reached"` is a usage limit. `quotaLimits.resetsAt` is when it resets.
 - `error == "authentication_failed"` is an expired login.
-- `usageLimitNote` on a user entry is Claude Code telling the session its limit is reached and the turn ends on a grace allowance. It counts as a usage limit at once, so the account rotates while the session wraps up. It carries no reset time: the account is held for the 5 hour fallback until an error of a request still in flight tells the real one (`limit_reset_known`). The session that stopped on it is compacted and told to continue once it is idle.
+- `usageLimitNote == "wrap_up"` on a user entry is Claude Code telling the session its limit is reached and the turn ends on a grace allowance (`"release"` takes it back and counts for nothing). It counts as a usage limit at once, so the account rotates while the session wraps up, unless it comes within 15 minutes of a switch: sessions keep sending on the old login for minutes (377 s seen), so such a notice belongs to the account already left. It carries no reset time: the account is held for the 5 hour fallback until an error of a request still in flight tells the real one (`limit_reset_known`). The session that stopped on it is compacted and told to continue once it is idle.
 
 A reworded or translated message does not break detection. A short-lived 429 is not a quota limit and is ignored.
 

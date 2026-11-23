@@ -24,6 +24,8 @@ FALLBACK_HOURS = 5
 GUARD_SECONDS = 120
 GUARD_STEP = 5
 INFLIGHT_GRACE = 90
+NOTE_GRACE = 900
+WRAP_UP = "wrap_up"
 TAIL_BYTES = 262144
 RENEW_EVERY = 6 * 3600
 RENEW_TIMEOUT = 180
@@ -498,6 +500,7 @@ class Hit(NamedTuple):
     ts: Optional[float]
     uuid: Optional[str]
     resets: Optional[float] = None
+    note: bool = False
 
 
 def entry_ts(e: dict) -> Optional[float]:
@@ -567,14 +570,15 @@ def last_turn_entry(path: str) -> Optional[str]:
 
 def entry_note(line: str) -> Optional[Hit]:
     """Return a limit Hit when this transcript line is Claude Code's notice that the usage limit is reached and the turn
-    is ending on a grace allowance, else None. Read from the entry's usageLimitNote field, never from its text."""
+    is ending on a grace allowance (usageLimitNote "wrap_up"), else None: its other value, "release", takes the notice
+    back. Read from the entry's usageLimitNote field, never from its text."""
     try:
         e = json.loads(line)
     except ValueError:
         return None
-    if not isinstance(e, dict) or e.get("type") != "user" or not e.get("usageLimitNote"):
+    if not isinstance(e, dict) or e.get("type") != "user" or e.get("usageLimitNote") != WRAP_UP:
         return None
-    return Hit("limit", str(e["usageLimitNote"]), entry_ts(e), e.get("uuid"))
+    return Hit("limit", WRAP_UP, entry_ts(e), e.get("uuid"), None, True)
 
 
 def is_prompt(e: dict) -> bool:
@@ -586,7 +590,7 @@ def is_prompt(e: dict) -> bool:
 
 def closing_note(path: str) -> Optional[Hit]:
     """The usage-limit notice of a transcript's last turn, read from its tail; None when a turn started after the
-    latest notice or the tail holds none."""
+    latest notice, Claude Code took it back, or the tail holds none."""
     try:
         with open(path, "rb") as fh:
             fh.seek(max(0, os.path.getsize(path) - TAIL_BYTES))
@@ -603,9 +607,8 @@ def closing_note(path: str) -> Optional[Hit]:
             continue
         if not isinstance(e, dict) or e.get("type") != "user":
             continue
-        note = entry_note(line)
-        if note or is_prompt(e):
-            return note
+        if e.get("usageLimitNote") or is_prompt(e):
+            return entry_note(line)
     return None
 
 
@@ -839,6 +842,7 @@ class Rotator:
             "continue_due": {cd: {str(pid): list(v) for pid, v in due.items()} for cd, due in self.continue_due.items() if due},
             "noted": {cd: dict(paths) for cd, paths in self.noted.items() if paths},
             "old_bridge": {str(pid): bridge for pid, bridge in self.old_bridge.items()},
+            "fallback": dict(self.fallback),
         }
 
     def load_pending(self) -> None:
@@ -850,6 +854,7 @@ class Rotator:
         self.continue_due = {cd: {int(pid): tuple(v) for pid, v in due.items()} for cd, due in held.get("continue_due", {}).items()}
         self.noted = {cd: dict(paths) for cd, paths in held.get("noted", {}).items()}
         self.old_bridge = {int(pid): bridge for pid, bridge in held.get("old_bridge", {}).items()}
+        self.fallback = dict(held.get("fallback", {}))
         self.saved = self.pending()
         if self.compact_due or self.continue_due or self.noted:
             self.ctx.log("pending_restored", compact=sum(map(len, self.compact_due.values())),
@@ -989,7 +994,8 @@ class Rotator:
                     hit = hit._replace(resets=noted[key] or None)
             if not hit or hit.kind != "limit" or (hit.uuid or path) in self.woken:
                 continue
-            if not (hit.ts is not None and hit.ts <= switched + INFLIGHT_GRACE or hit.resets and hit.resets <= ctx.now()):
+            grace = NOTE_GRACE if hit.note else INFLIGHT_GRACE
+            if not (hit.ts is not None and hit.ts <= switched + grace or hit.resets and hit.resets <= ctx.now()):
                 continue
             if not self.rc_ready(cd, p.pid, session_info(cd, p.pid)) or not prompt_empty(ctx.tmux_capture(p)):
                 continue
@@ -1321,7 +1327,7 @@ class Rotator:
     def on_limit(self, cd: str, hits: list) -> None:
         ctx = self.ctx
         switched = load_state(ctx)["switched_at"].get(cd, 0)
-        fresh = [h for h in hits if h.ts is None or h.ts > switched + INFLIGHT_GRACE]
+        fresh = [h for h in hits if h.ts is None or h.ts > switched + (NOTE_GRACE if h.note else INFLIGHT_GRACE)]
         if not fresh:
             ctx.log("limit_inflight_ignored", config_dir=cd, count=len(hits))
             known, left = next((h.resets for h in hits if h.resets), None), self.fallback.get(cd)
