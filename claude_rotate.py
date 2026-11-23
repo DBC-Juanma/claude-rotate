@@ -34,7 +34,7 @@ COMPACT_TEXT = ("/compact Account rotated (claude-rotate). Keep what this sessio
                 "and the next step, and the local file and URL of every artifact this session published.")
 CONTINUE_TEXT = ("Account rotated (claude-rotate) and the conversation compacted. First republish every artifact this "
                  "session published, from its local file, so it lives on the current account, and give me the new links. "
-                 "Then continue where you stopped.")
+                 "Then continue where you stopped: a usage limit that stopped you no longer applies.")
 ACTIVE_WINDOW = 30 * 60
 COMPACT_WAIT = 10 * 60
 COMPACT_MARK = b'"compact_boundary"'
@@ -45,6 +45,7 @@ ENTER_TRIES = 4
 CLEAR_KEYS = ["C-u", "BSpace"] * (ENTER_TRIES + 2) + ["C-u"]
 TITLE_MAX = 80
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+PENDING_FILE = "pending.json"
 RC_TEXT = "/remote-control"
 RC_RETRY = 30
 PROMPT_FREE = ("idle", "shell")
@@ -102,10 +103,10 @@ def real_list_procs() -> list:
 def _orca(proc: Proc, *args) -> dict:
     """Run the Orca CLI against proc's terminal with args; returns its JSON result, {} when it fails."""
     cmd = [proc.orca_cli, "terminal", *args, "--terminal", proc.pane.removeprefix(ORCA_PREFIX), "--json"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=ORCA_TIMEOUT)
     try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=ORCA_TIMEOUT)
         return json.loads(r.stdout).get("result") or {}
-    except ValueError:
+    except (subprocess.TimeoutExpired, ValueError):
         return {}
 
 
@@ -564,9 +565,61 @@ def last_turn_entry(path: str) -> Optional[str]:
     return None
 
 
+def entry_note(line: str) -> Optional[Hit]:
+    """Return a limit Hit when this transcript line is Claude Code's notice that the usage limit is reached and the turn
+    is ending on a grace allowance, else None. Read from the entry's usageLimitNote field, never from its text."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(e, dict) or e.get("type") != "user" or not e.get("usageLimitNote"):
+        return None
+    return Hit("limit", str(e["usageLimitNote"]), entry_ts(e), e.get("uuid"))
+
+
+def is_prompt(e: dict) -> bool:
+    """Whether a transcript user entry starts a turn: not a tool result and not a note Claude Code added itself."""
+    content = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
+    tool = isinstance(content, list) and any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content)
+    return not (tool or e.get("isMeta") or "toolUseResult" in e)
+
+
+def closing_note(path: str) -> Optional[Hit]:
+    """The usage-limit notice of a transcript's last turn, read from its tail; None when a turn started after the
+    latest notice or the tail holds none."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - TAIL_BYTES))
+            lines = fh.read().split(b"\n")
+    except OSError:
+        return None
+    for raw in reversed(lines):
+        if b'"user"' not in raw:
+            continue
+        line = raw.decode(errors="replace")
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("type") != "user":
+            continue
+        note = entry_note(line)
+        if note or is_prompt(e):
+            return note
+    return None
+
+
+def boot_id() -> str:
+    """The kernel's id of this boot: process ids saved under another one name other processes."""
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
 def session_info(cd: str, pid: int) -> dict:
-    """The live session record Claude Code keeps at <cd>/sessions/<pid>.json, or {} when absent."""
-    return read_json(Path(cd) / "sessions" / f"{pid}.json", {}) or {}
+    """The live session record Claude Code keeps at <cd>/sessions/<pid>.json, or {} when absent or read half-written."""
+    try:
+        return read_json(Path(cd) / "sessions" / f"{pid}.json", {}) or {}
+    except ValueError:
+        return {}
 
 
 def parent_is_shell(pid: int) -> bool:
@@ -772,6 +825,42 @@ class Rotator:
         self.stale_tried: set = set()
         self.hand_off: set = set()
         self.own_disconnects: set = set()
+        self.noted: dict = {}
+        self.fallback: dict = {}
+        self.saved = None
+        self.load_pending()
+
+    def pending(self) -> dict:
+        """What the watcher still owes its sessions, as JSON: the compactions and continues due, the sessions a
+        usage-limit notice stopped and each session's bridge at the last switch."""
+        return {
+            "boot": boot_id(),
+            "compact_due": {cd: sorted(pids) for cd, pids in self.compact_due.items() if pids},
+            "continue_due": {cd: {str(pid): list(v) for pid, v in due.items()} for cd, due in self.continue_due.items() if due},
+            "noted": {cd: dict(paths) for cd, paths in self.noted.items() if paths},
+            "old_bridge": {str(pid): bridge for pid, bridge in self.old_bridge.items()},
+        }
+
+    def load_pending(self) -> None:
+        """Take back what a previous watcher of this boot still owed, so a restart forgets no session."""
+        held = read_json(self.ctx.root / PENDING_FILE, {}) or {}
+        if held.get("boot") != boot_id():
+            return
+        self.compact_due = {cd: set(pids) for cd, pids in held.get("compact_due", {}).items()}
+        self.continue_due = {cd: {int(pid): tuple(v) for pid, v in due.items()} for cd, due in held.get("continue_due", {}).items()}
+        self.noted = {cd: dict(paths) for cd, paths in held.get("noted", {}).items()}
+        self.old_bridge = {int(pid): bridge for pid, bridge in held.get("old_bridge", {}).items()}
+        self.saved = self.pending()
+        if self.compact_due or self.continue_due or self.noted:
+            self.ctx.log("pending_restored", compact=sum(map(len, self.compact_due.values())),
+                         resume=sum(map(len, self.continue_due.values())), noted=sum(map(len, self.noted.values())))
+
+    def save_pending(self) -> None:
+        """Write what is owed when it changed since the last write."""
+        now = self.pending()
+        if now != self.saved:
+            atomic_write_json(self.ctx.root / PENDING_FILE, now)
+            self.saved = now
 
     def type_line(self, p: Proc, text: str) -> bool:
         """Type text into p's empty input box and submit it; returns whether it was submitted.
@@ -846,6 +935,10 @@ class Rotator:
                     continue
                 line = raw.decode(errors="replace")
                 hit = entry_error(line)
+                if hit is None and b'"usageLimitNote"' in raw:
+                    hit = entry_note(line)
+                    if hit:
+                        self.noted.setdefault(cd, {})[os.path.normpath(f)] = 0
                 if hit and hit.kind == "limit":
                     hits.append(hit)
                 elif hit:
@@ -862,8 +955,9 @@ class Rotator:
             self.ctx.log("rc_disconnected_by_hand", transcript=path)
 
     def wake(self, cd: str) -> list:
-        """Compact each tmux session of cd whose last turn is a usage-limit error that is resolved, while cd is on a
-        healthy account; resume tells it to continue once the compaction is in its transcript.
+        """Compact each tmux session of cd whose last turn is a usage-limit error that is resolved, or ended on a
+        usage-limit notice this watcher saw and that is resolved, while cd is on a healthy account; resume tells it to
+        continue once the compaction is in its transcript.
 
         A limit error is resolved when cd switched after it (on_limit's in-flight grace included) or when the limit it
         reports has reset. Any other error, such as a failed login, gets nothing. A session already waiting for resume
@@ -876,12 +970,23 @@ class Rotator:
         if not cur or is_limited(st, cur, ctx.now()) or is_dead(st, cur):
             return woken
         switched, pending = st["switched_at"].get(cd, 0), self.continue_due.get(cd, {})
+        noted, live = self.noted.setdefault(cd, {}), set()
         for p in ctx.list_procs():
-            if os.path.normpath(p.config_dir) != os.path.normpath(cd) or not p.pane or p.pane in woken or p.pid in pending:
+            if os.path.normpath(p.config_dir) != os.path.normpath(cd) or not p.pane:
                 continue
             path = session_transcript(cd, p.pid)
+            key = os.path.normpath(path) if path else None
+            live.add(key)
+            if p.pane in woken or p.pid in pending:
+                continue
             line = last_turn_entry(path) if path else None
             hit = entry_error(line) if line else None
+            if hit is None and key in noted and is_idle(line):
+                hit = closing_note(path)
+                if hit is None:
+                    del noted[key]
+                else:
+                    hit = hit._replace(resets=noted[key] or None)
             if not hit or hit.kind != "limit" or (hit.uuid or path) in self.woken:
                 continue
             if not (hit.ts is not None and hit.ts <= switched + INFLIGHT_GRACE or hit.resets and hit.resets <= ctx.now()):
@@ -891,9 +996,12 @@ class Rotator:
             offset = os.path.getsize(path)
             self.type_line(p, COMPACT_TEXT)
             self.woken.add(hit.uuid or path)
+            noted.pop(key, None)
             self.compact_due.get(cd, set()).discard(p.pid)
             self.continue_due.setdefault(cd, {})[p.pid] = (path, offset, ctx.now())
             woken.append(p.pane)
+        for key in [key for key in noted if key not in live]:
+            del noted[key]
         if woken:
             ctx.log("woke", config_dir=cd, panes=",".join(woken))
         return woken
@@ -1087,7 +1195,9 @@ class Rotator:
             path = session_transcript(cd, pid)
             line = last_turn_entry(path) if path else None
             hit = entry_error(line) if line else None
-            if not path or hit and hit.kind == "limit" or not prompt_empty(ctx.tmux_capture(p)):
+            if not path or hit and hit.kind == "limit" or os.path.normpath(path) in self.noted.get(cd, {}):
+                continue
+            if not prompt_empty(ctx.tmux_capture(p)):
                 continue
             offset = os.path.getsize(path)
             self.type_line(p, COMPACT_TEXT)
@@ -1214,6 +1324,16 @@ class Rotator:
         fresh = [h for h in hits if h.ts is None or h.ts > switched + INFLIGHT_GRACE]
         if not fresh:
             ctx.log("limit_inflight_ignored", config_dir=cd, count=len(hits))
+            known, left = next((h.resets for h in hits if h.resets), None), self.fallback.get(cd)
+            if known and left:
+                with ctx.lock():
+                    st = load_state(ctx)
+                    st["limited"][left] = known
+                    save_state(ctx, st)
+                del self.fallback[cd]
+                for key, held in self.noted.get(cd, {}).items():
+                    self.noted[cd][key] = known if held else held
+                ctx.log("limit_reset_known", email=left, until=dt.datetime.fromtimestamp(known).isoformat(" ", "seconds"))
             return
         cur = current_email(cd)
         until = next((h.resets for h in fresh if h.resets), None)
@@ -1224,6 +1344,12 @@ class Rotator:
                 st = load_state(ctx)
                 st["limited"][cur] = until
                 save_state(ctx, st)
+        if fallback and cur:
+            self.fallback[cd] = cur
+        else:
+            self.fallback.pop(cd, None)
+        for key, held in self.noted.get(cd, {}).items():
+            self.noted[cd][key] = held or until
         ctx.log("limit_hit", email=cur, config_dir=cd, until=dt.datetime.fromtimestamp(until).isoformat(" ", "seconds"),
                 fallback="5h" if fallback else None)
         self.rotate(cd)
@@ -1314,6 +1440,7 @@ class Rotator:
             self.reconnect_bg(cd)
             self.compact(cd)
             self.resume(cd)
+        self.save_pending()
         renew_due(self.ctx)
 
     def run(self, interval: float) -> None:

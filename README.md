@@ -84,6 +84,7 @@ It reads the entry's structured fields, never its text:
 
 - `apiError == "usage_limit_reached"` is a usage limit. `quotaLimits.resetsAt` is when it resets.
 - `error == "authentication_failed"` is an expired login.
+- `usageLimitNote` on a user entry is Claude Code telling the session its limit is reached and the turn ends on a grace allowance. It counts as a usage limit at once, so the account rotates while the session wraps up. It carries no reset time: the account is held for the 5 hour fallback until an error of a request still in flight tells the real one (`limit_reset_known`). The session that stopped on it is compacted and told to continue once it is idle.
 
 A reworded or translated message does not break detection. A short-lived 429 is not a quota limit and is ignored.
 
@@ -132,7 +133,7 @@ A session is compacted only when all of these hold:
 - its input box is empty (a draft or a dialog makes it wait);
 - with Remote Control on, it has a new bridge (see below).
 
-The list of sessions owed a compaction lives in memory. Restarting the watcher drops it.
+What the watcher still owes its sessions (compactions, continues, sessions a limit notice stopped) is saved in `pending.json` after every tick and taken back at start (`pending_restored`), so a restart or a crash forgets no session. A file from another boot is ignored: its process ids name other processes.
 
 ### Remote Control
 
@@ -402,7 +403,7 @@ All events are listed under [Log events](#log-events).
 
 Stale-bridge disconnects and compactions also need a free session (`idle` or `shell`) and an empty box.
 
-**A session was never compacted or continued.** With Remote Control on, wake and compact wait for the session's new bridge. If the bridge never comes back, they never run. Get the bridge back (see above) or type the commands yourself. Pending compactions are also lost when the watcher restarts.
+**A session was never compacted or continued.** With Remote Control on, wake and compact wait for the session's new bridge. If the bridge never comes back, they never run. Get the bridge back (see above) or type the commands yourself.
 
 **`renew_error`.** The renewal failed for a reason other than a rejected login: timeout (180 seconds), network, or `claude` not found on the service's `PATH`. It is retried on every tick until it works, so the line repeats. Run `claude-rotate check` to see the result per account.
 
@@ -496,6 +497,8 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 | `rc_disconnected_by_hand` | you disconnected Remote Control yourself; the session is left alone |
 | `rc_restarted` / `rc_restart_failed` | a session was restarted with `claude --resume` / didn't exit |
 | `type_failed` | typed text didn't submit; the input box was cleared |
+| `pending_restored` | the watcher started and took back what the previous one still owed |
+| `limit_reset_known` | an account held for the 5 hour fallback got its real reset time |
 
 ### Caveats
 
