@@ -63,6 +63,7 @@ RC_SETTLE = 20
 RC_DISCONNECT = "Disconnect this session"
 RC_GRACE = 60
 RC_BACKOFF_MAX = 1800
+RC_DIALOG_WATCH = 120
 OWNER_RECHECK = 300
 HAND_DISCONNECT = b"<local-command-stdout>Remote Control disconnected.</local-command-stdout>"
 MENU_STEPS = 4
@@ -817,6 +818,7 @@ class Rotator:
         self.rc_restarted: dict = {}
         self.auth_hits: dict = {}
         self.rc_dialogs: set = set()
+        self.rc_typed: dict = {}
         self.compact_due: dict = {}
         self.continue_due: dict = {}
         self.old_bridge: dict = {}
@@ -878,6 +880,8 @@ class Rotator:
         left there as a draft for the user to send.
         """
         ctx = self.ctx
+        if text.startswith(RC_TEXT):
+            self.rc_typed[p.pane] = ctx.now()
         ctx.tmux_send(p, [text], literal=True)
         if self.wait_box(p, text, True):
             for _ in range(ENTER_TRIES):
@@ -1250,13 +1254,19 @@ class Rotator:
         "Remote Control isn't connected" one /remote-control opens while the old bridge is still switching off.
 
         Either leaves the session waiting on it; Escape is its own "continue". The dialog of a connected session marks it
-        so reconnect does not type into it again. Returns the panes closed.
+        so reconnect does not type into it again. Only panes the watcher typed /remote-control into in the last
+        RC_DIALOG_WATCH seconds, or that showed a dialog on the last tick, are read: reading a pane starts a process
+        (an Orca CLI) and nothing else opens these dialogs. Returns the panes closed.
         """
         ctx, closed, seen, kinds = self.ctx, [], set(), []
         if not rc_wanted(cd):
             return closed
+        now = ctx.now()
+        self.rc_typed = {pane: at for pane, at in self.rc_typed.items() if now - at < RC_DIALOG_WATCH}
         for p in ctx.list_procs():
             if os.path.normpath(p.config_dir) != os.path.normpath(cd) or not p.pane or p.pane in seen:
+                continue
+            if p.pane not in self.rc_typed and p.pane not in self.rc_dialogs:
                 continue
             if session_info(cd, p.pid).get("kind") != "interactive":
                 continue
