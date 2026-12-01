@@ -34,9 +34,12 @@ LIMIT_ERROR = "usage_limit_reached"
 AUTH_ERROR = "authentication_failed"
 COMPACT_TEXT = ("/compact Account rotated (claude-rotate). Keep what this session was doing, what is done, what is pending "
                 "and the next step, and the local file and URL of every artifact this session published.")
-CONTINUE_TEXT = ("Account rotated (claude-rotate) and the conversation compacted. First republish every artifact this "
-                 "session published, from its local file, so it lives on the current account, and give me the new links. "
-                 "Then continue where you stopped: a usage limit that stopped you no longer applies.")
+CONTINUE_TEXT = ("Account rotated (claude-rotate) and the conversation compacted. The rotation is not a new task and "
+                 "needs no status report. If this session published artifacts, republish each from its local file so it "
+                 "lives on the current account and give me the new links; if it published none, say nothing about "
+                 "artifacts. Then resume the work you were doing when the usage limit stopped you; that limit no longer "
+                 "applies. If no work was in progress (it was finished, or it waits for my answer), reply in one line "
+                 "naming what it waits for, and never call it finished while something waits for me.")
 ACTIVE_WINDOW = 30 * 60
 COMPACT_WAIT = 10 * 60
 COMPACT_MARK = b'"compact_boundary"'
@@ -1340,7 +1343,8 @@ class Rotator:
         fresh = [h for h in hits if h.ts is None or h.ts > switched + (NOTE_GRACE if h.note else INFLIGHT_GRACE)]
         if not fresh:
             ctx.log("limit_inflight_ignored", config_dir=cd, count=len(hits))
-            known, left = next((h.resets for h in hits if h.resets), None), self.fallback.get(cd)
+            known = next((h.resets for h in hits if h.resets and h.ts is not None and h.ts <= switched), None)
+            left = self.fallback.get(cd)
             if known and left:
                 with ctx.lock():
                     st = load_state(ctx)
