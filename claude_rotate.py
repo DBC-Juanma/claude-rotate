@@ -27,9 +27,10 @@ NOTE_GRACE = 900
 WRAP_UP = "wrap_up"
 TAIL_BYTES = 262144
 RENEW_EVERY = 6 * 3600
-RENEW_TIMEOUT = 180
 PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 LIMIT_ERROR = "usage_limit_reached"
 AUTH_ERROR = "authentication_failed"
 COMPACT_TEXT = ("/compact Account rotated (claude-rotate). Keep what this session was doing, what is done, what is pending "
@@ -148,13 +149,6 @@ def claude_env(config_dir: str) -> dict:
     return env
 
 
-def real_run_claude(config_dir: str) -> tuple:
-    """Run a one-word prompt with claude in an isolated config dir; return (returncode, stdout). Raises on timeout."""
-    r = subprocess.run(["claude", "-p", "Reply with the single word ok", "--output-format", "json"], env=claude_env(config_dir),
-                       capture_output=True, text=True, timeout=RENEW_TIMEOUT, cwd=config_dir)
-    return r.returncode, r.stdout + ("\n" + r.stderr if r.returncode else "")
-
-
 def real_claude_login(config_dir: str, email: Optional[str]) -> None:
     """Run the interactive `claude auth login` against config_dir. Raises if it fails."""
     subprocess.run(["claude", "auth", "login"] + (["--email", email] if email else []), env=claude_env(config_dir), check=True)
@@ -168,6 +162,21 @@ def real_token_email(access_token: str) -> Optional[str]:
             return (json.load(r).get("account") or {}).get("email")
     except (urllib.error.URLError, OSError, ValueError):
         return None
+
+
+def real_refresh_oauth(oauth: dict, now_ms: int) -> dict:
+    """Refresh a claudeAiOauth with its refresh token the way Claude Code does (POST TOKEN_URL, its CLIENT_ID and the
+    token's scopes) and return the new claudeAiOauth: every other key kept, accessToken, refreshToken and expiresAt
+    replaced. Raises urllib.error.HTTPError when the server refuses."""
+    body = json.dumps({"grant_type": "refresh_token", "refresh_token": oauth["refreshToken"], "client_id": CLIENT_ID,
+                       "scope": " ".join(oauth["scopes"])}).encode()
+    version = subprocess.run(["claude", "--version"], capture_output=True, text=True, check=True).stdout.split()[0]
+    req = urllib.request.Request(TOKEN_URL, data=body, method="POST", headers={
+        "Content-Type": "application/json", "User-Agent": f"claude-cli/{version} (external, cli)"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.load(r)
+    return {**oauth, "accessToken": d["access_token"], "refreshToken": d.get("refresh_token") or oauth["refreshToken"],
+            "expiresAt": now_ms + int(d["expires_in"]) * 1000}
 
 
 def real_usage_reset(access_token: str) -> float:
@@ -187,19 +196,19 @@ class Ctx:
 
     def __init__(self, root: Path = DEFAULT_ROOT, now: Callable = time.time, sleep: Callable = time.sleep,
                  list_procs: Callable = real_list_procs,
-                 tmux_send: Callable = real_tmux_send, tmux_capture: Callable = real_tmux_capture, out=None, run_claude: Callable = real_run_claude,
+                 tmux_send: Callable = real_tmux_send, tmux_capture: Callable = real_tmux_capture, out=None,
                  token_email: Callable = real_token_email, claude_login: Callable = real_claude_login,
-                 usage_reset: Callable = real_usage_reset):
+                 usage_reset: Callable = real_usage_reset, refresh_oauth: Callable = real_refresh_oauth):
         self.root = Path(root)
         self.now = now
         self.sleep = sleep
         self.list_procs = list_procs
         self.tmux_send = tmux_send
         self.tmux_capture = tmux_capture
-        self.run_claude = run_claude
         self.token_email = token_email
         self.claude_login = claude_login
         self.usage_reset = usage_reset
+        self.refresh_oauth = refresh_oauth
         self.out = out or sys.stdout
         self._depth = 0
         self._fh = None
@@ -440,48 +449,34 @@ def usable_oauth(o) -> bool:
 
 
 def renew(ctx: Ctx, email: str) -> str:
-    """Renew an idle account's tokens through claude in an isolated dir. Returns 'ok', 'dead' or 'error'.
+    """Refresh an idle account's tokens with its refresh token at the OAuth endpoint (no quota spent, so a limited
+    account renews too). Returns 'ok', 'dead' (the server refused the refresh token) or 'error'.
 
-    Holds the lock throughout so no switch can hand out the token being rotated. The vault slot is rewritten
-    only with a complete, changed claudeAiOauth; any failure leaves it untouched.
+    Holds the lock throughout so no switch can hand out the token being rotated; the slot is written right after the
+    server answers, since the old refresh token stops working once it is used.
     """
     with ctx.lock():
         slot = load_slot(ctx, email)
         if slot is None or not usable_oauth(slot.get("claudeAiOauth")):
             return _mark_dead(ctx, email, "vault slot has no usable tokens")
-        with tempfile.TemporaryDirectory(prefix="claude-rotate-renew-") as t:
-            os.chmod(t, 0o700)
-            atomic_write_json(Path(t) / ".credentials.json", {"claudeAiOauth": slot["claudeAiOauth"]})
-            atomic_write_json(Path(t) / ".claude.json", {"oauthAccount": slot.get("oauthAccount"), "hasCompletedOnboarding": True})
-            try:
-                rc, out = ctx.run_claude(t)
-            except (subprocess.TimeoutExpired, OSError) as e:
-                ctx.log("renew_error", email=email, reason=type(e).__name__)
-                return "error"
-            errors = api_errors(t)
-            new = (read_json(Path(t) / ".credentials.json", {}) or {}).get("claudeAiOauth")
-        if usable_oauth(new) and new != slot["claudeAiOauth"]:
-            slot["claudeAiOauth"] = new
-            save_slot(ctx, slot)
         try:
-            res = json.loads(out.strip().splitlines()[0] if rc == 0 else out)
-        except (ValueError, IndexError):
-            res = None
-        failed = rc != 0 or not isinstance(res, dict) or res.get("is_error")
-        if failed:
-            text = str(res.get("result") if isinstance(res, dict) else out).strip().replace("\n", " ")[:160]
-            if AUTH_ERROR in errors:
+            new = ctx.refresh_oauth(slot["claudeAiOauth"], int(ctx.now() * 1000))
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace").strip().replace("\n", " ")[:160]
+            if e.code in (400, 401) and "invalid_grant" in text:
                 return _mark_dead(ctx, email, text)
-            ctx.log("renew_error", email=email, reason=text or f"exit {rc}")
+            ctx.log("renew_error", email=email, reason=f"HTTP {e.code} {text}")
             return "error"
-        if not usable_oauth(new):
-            ctx.log("renew_error", email=email, reason="claude left no usable credentials; slot untouched")
+        except (urllib.error.URLError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
+            ctx.log("renew_error", email=email, reason=f"{type(e).__name__} {e}")
             return "error"
+        slot["claudeAiOauth"] = new
+        save_slot(ctx, slot)
         st = load_state(ctx)
         st["renewed"][email] = ctx.now()
         st["dead"].pop(email, None)
         save_state(ctx, st)
-        ctx.log("renewed", email=email, expires=fmt_ts(new["expiresAt"] / 1000) if new.get("expiresAt") else None)
+        ctx.log("renewed", email=email, expires=fmt_ts(new["expiresAt"] / 1000))
         return "ok"
 
 
@@ -498,8 +493,7 @@ def renew_due(ctx: Ctx, force: bool = False) -> dict:
     with ctx.lock():
         cfg, st, live = load_config(ctx), load_state(ctx), live_emails(ctx)
         due = [e for e in cfg["order"] if e not in live and load_slot(ctx, e) is not None and
-               (force or (not is_dead(st, e) and not is_limited(st, e, ctx.now()) and
-                          ctx.now() - st["renewed"].get(e, 0) >= RENEW_EVERY))]
+               (force or (not is_dead(st, e) and ctx.now() - st["renewed"].get(e, 0) >= RENEW_EVERY))]
     return {e: renew(ctx, e) for e in due}
 
 
@@ -552,19 +546,6 @@ def entry_error(line: str) -> Optional[Hit]:
     resets = (e.get("quotaLimits") or {}).get("resetsAt")
     return Hit(kind, str(content or ""), entry_ts(e), e.get("uuid"), float(resets) if resets else None)
 
-
-def api_errors(config_dir: str) -> set:
-    """The error kinds (the entries' error field) Claude Code recorded in the transcripts under config_dir."""
-    kinds = set()
-    for f in glob.glob(os.path.join(config_dir, "projects", "**", "*.jsonl"), recursive=True):
-        for line in Path(f).read_text(errors="replace").splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(e, dict) and e.get("isApiErrorMessage") and e.get("error"):
-                kinds.add(e["error"])
-    return kinds
 
 
 def last_turn_entry(path: str) -> Optional[str]:
