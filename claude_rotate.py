@@ -20,7 +20,6 @@ from typing import Callable, NamedTuple, Optional
 
 DEFAULT_CONFIG_DIR = str(Path.home() / ".claude")
 DEFAULT_ROOT = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-rotate"
-FALLBACK_HOURS = 5
 GUARD_SECONDS = 120
 GUARD_STEP = 5
 INFLIGHT_GRACE = 90
@@ -30,6 +29,7 @@ TAIL_BYTES = 262144
 RENEW_EVERY = 6 * 3600
 RENEW_TIMEOUT = 180
 PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 LIMIT_ERROR = "usage_limit_reached"
 AUTH_ERROR = "authentication_failed"
 COMPACT_TEXT = ("/compact Account rotated (claude-rotate). Keep what this session was doing, what is done, what is pending "
@@ -170,13 +170,26 @@ def real_token_email(access_token: str) -> Optional[str]:
         return None
 
 
+def real_usage_reset(access_token: str) -> float:
+    """Epoch at which the account owning access_token gets its usage back, from the OAuth usage endpoint: the latest
+    resets_at of its exhausted limits (percent >= 100), or of the active limit when none reads 100. Raises if the
+    endpoint cannot be read or names no reset."""
+    req = urllib.request.Request(USAGE_URL, headers={"Authorization": f"Bearer {access_token}", "anthropic-beta": "oauth-2025-04-20"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        limits = json.load(r)["limits"]
+    hit = [x for x in limits if (x.get("percent") or 0) >= 100 and x.get("resets_at")]
+    hit = hit or [x for x in limits if x.get("is_active") and x.get("resets_at")]
+    return max(dt.datetime.fromisoformat(x["resets_at"]).timestamp() for x in hit)
+
+
 class Ctx:
     """Runtime context: state locations and injectable side effects."""
 
     def __init__(self, root: Path = DEFAULT_ROOT, now: Callable = time.time, sleep: Callable = time.sleep,
                  list_procs: Callable = real_list_procs,
                  tmux_send: Callable = real_tmux_send, tmux_capture: Callable = real_tmux_capture, out=None, run_claude: Callable = real_run_claude,
-                 token_email: Callable = real_token_email, claude_login: Callable = real_claude_login):
+                 token_email: Callable = real_token_email, claude_login: Callable = real_claude_login,
+                 usage_reset: Callable = real_usage_reset):
         self.root = Path(root)
         self.now = now
         self.sleep = sleep
@@ -186,6 +199,7 @@ class Ctx:
         self.run_claude = run_claude
         self.token_email = token_email
         self.claude_login = claude_login
+        self.usage_reset = usage_reset
         self.out = out or sys.stdout
         self._depth = 0
         self._fh = None
@@ -834,7 +848,7 @@ class Rotator:
         self.hand_off: set = set()
         self.own_disconnects: set = set()
         self.noted: dict = {}
-        self.fallback: dict = {}
+        self.unread: dict = {}
         self.saved = None
         self.load_pending()
 
@@ -847,7 +861,6 @@ class Rotator:
             "continue_due": {cd: {str(pid): list(v) for pid, v in due.items()} for cd, due in self.continue_due.items() if due},
             "noted": {cd: dict(paths) for cd, paths in self.noted.items() if paths},
             "old_bridge": {str(pid): bridge for pid, bridge in self.old_bridge.items()},
-            "fallback": dict(self.fallback),
         }
 
     def load_pending(self) -> None:
@@ -859,7 +872,6 @@ class Rotator:
         self.continue_due = {cd: {int(pid): tuple(v) for pid, v in due.items()} for cd, due in held.get("continue_due", {}).items()}
         self.noted = {cd: dict(paths) for cd, paths in held.get("noted", {}).items()}
         self.old_bridge = {int(pid): bridge for pid, bridge in held.get("old_bridge", {}).items()}
-        self.fallback = dict(held.get("fallback", {}))
         self.saved = self.pending()
         if self.compact_due or self.continue_due or self.noted:
             self.ctx.log("pending_restored", compact=sum(map(len, self.compact_due.values())),
@@ -1343,35 +1355,25 @@ class Rotator:
         fresh = [h for h in hits if h.ts is None or h.ts > switched + (NOTE_GRACE if h.note else INFLIGHT_GRACE)]
         if not fresh:
             ctx.log("limit_inflight_ignored", config_dir=cd, count=len(hits))
-            known = next((h.resets for h in hits if h.resets and h.ts is not None and h.ts <= switched), None)
-            left = self.fallback.get(cd)
-            if known and left:
-                with ctx.lock():
-                    st = load_state(ctx)
-                    st["limited"][left] = known
-                    save_state(ctx, st)
-                del self.fallback[cd]
-                for key, held in self.noted.get(cd, {}).items():
-                    self.noted[cd][key] = known if held else held
-                ctx.log("limit_reset_known", email=left, until=dt.datetime.fromtimestamp(known).isoformat(" ", "seconds"))
             return
         cur = current_email(cd)
-        until = next((h.resets for h in fresh if h.resets), None)
-        fallback = until is None
-        until = until or ctx.now() + FALLBACK_HOURS * 3600
+        held = load_state(ctx)["limited"].get(cur, 0) if cur else 0
+        until = next((h.resets for h in fresh if h.resets), None) or (held if held > ctx.now() else None)
+        if until is None:
+            try:
+                until = ctx.usage_reset(live_oauth(cd)["accessToken"])
+            except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as x:
+                self.unread[cd] = fresh
+                ctx.log("usage_unreadable", email=cur, config_dir=cd, error=x)
+                return
         with ctx.lock():
             if cur:
                 st = load_state(ctx)
                 st["limited"][cur] = until
                 save_state(ctx, st)
-        if fallback and cur:
-            self.fallback[cd] = cur
-        else:
-            self.fallback.pop(cd, None)
         for key, held in self.noted.get(cd, {}).items():
             self.noted[cd][key] = held or until
-        ctx.log("limit_hit", email=cur, config_dir=cd, until=dt.datetime.fromtimestamp(until).isoformat(" ", "seconds"),
-                fallback="5h" if fallback else None)
+        ctx.log("limit_hit", email=cur, config_dir=cd, until=dt.datetime.fromtimestamp(until).isoformat(" ", "seconds"))
         self.rotate(cd)
 
     def reconcile(self, cd: str) -> None:
@@ -1446,7 +1448,7 @@ class Rotator:
             if not Path(cd).is_dir():
                 continue
             self.reconcile(cd)
-            hits = self.scan_limits(cd)
+            hits = self.scan_limits(cd) + self.unread.pop(cd, [])
             if self.drop_dead_live(cd):
                 continue
             if hits:
