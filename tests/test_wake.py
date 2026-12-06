@@ -19,10 +19,13 @@ class Panes:
     def __init__(self):
         self.box = {}
         self.submitted = []
+        self.stuck = set()
 
     def send(self, p, keys, literal=False):
         if literal:
             self.box[p.pane] = keys[0]
+        elif keys == ["Enter"] and p.pane in self.stuck:
+            return
         elif keys == ["Enter"] and self.box.get(p.pane):
             self.submitted.append((p.pane, self.box.pop(p.pane)))
         else:
@@ -90,6 +93,25 @@ def test_limit_stopped_session_is_told_to_continue_once_and_active_session_gets_
 
     r.tick()
     r.wake(str(cd))
+
+    assert panes.submitted == [("%1", cr.CONTINUE_TEXT)]
+
+
+def test_continue_that_does_not_submit_is_typed_again_on_the_next_tick(world):
+    ctx, cd, panes = world
+    session(cd, 1, "s1")
+    r = cr.Rotator(ctx)
+    r.tick()
+    write_turns(cd, "s1", LIMIT_ERROR)
+    panes.stuck.add("%1")
+
+    r.tick()
+
+    assert panes.submitted == []
+    assert "type_failed pane=%1" in ctx.out.getvalue()
+
+    panes.stuck.clear()
+    r.tick()
 
     assert panes.submitted == [("%1", cr.CONTINUE_TEXT)]
 

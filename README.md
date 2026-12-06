@@ -117,7 +117,7 @@ A session is stopped by the limit when its last turn is the usage-limit error, o
 
 > Account rotated (claude-rotate). The rotation is not a new task and needs no status report. If this session published artifacts, republish each from its local file so it lives on the current account and give me the new links; if it published none, say nothing about artifacts. Then resume the work you were doing when the usage limit stopped you; that limit no longer applies. If no work was in progress (it was finished, or it waits for my answer), reply in one line naming what it waits for, and never call it finished while something waits for me.
 
-It waits while the input box is not empty (a draft or a dialog) and, with Remote Control on, until the session has a new bridge (see below). Each limit hit is told once: if the text does not submit (`type_failed`), it is not typed again; type `continue` yourself.
+It waits while the input box is not empty (a draft or a dialog) and, with Remote Control on, until the session has a new bridge (see below). Each limit hit is told once: if the text does not submit (`type_failed`), it is typed again on the next tick.
 
 Nothing is compacted. A session that was working at the switch but was not stopped by the limit is not told to continue.
 

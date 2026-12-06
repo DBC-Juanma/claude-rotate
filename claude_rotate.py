@@ -982,7 +982,8 @@ class Rotator:
                 continue
             if not self.rc_ready(cd, p.pid, session_info(cd, p.pid)) or not prompt_empty(ctx.tmux_capture(p)):
                 continue
-            self.type_line(p, CONTINUE_TEXT)
+            if not self.type_line(p, CONTINUE_TEXT):
+                continue
             self.woken.add(hit.uuid or path)
             noted.pop(key, None)
             woken.append(p.pane)
