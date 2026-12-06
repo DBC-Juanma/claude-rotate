@@ -33,10 +33,10 @@ claude-rotate does all of this for you. It keeps one token slot per account (the
 2. **Scan.** Read the transcript lines appended since the last tick. Look for usage-limit errors, login errors and hand disconnects of Remote Control.
 3. **Drop a dead login.** If the live login has no usable tokens, or a session reported an expired login, mark the account dead and switch.
 4. **Switch on a limit**, or **recover**: if the current account is still limited and another one is free, switch to it.
-5. **Wake** the sessions the limit stopped: `/compact`, then "continue".
+5. **Wake** the sessions the limit stopped: tell them to continue.
 6. **Remote Control**: close leftover dialogs, disconnect bridges owned by the old account, reconnect `/remote-control`, reconnect background sessions.
-7. **Compact** the other sessions that were active at the switch.
-8. **Resume**: tell woken sessions to continue once their compaction is done.
+
+Sessions the limit did not stop are not told to continue.
 
 After every config dir, it **renews** idle accounts that are due (every 6 hours each).
 
@@ -52,12 +52,10 @@ flowchart TD
     RV -->|yes| N
     RV -->|no| W
     N{"Next available account?"} -->|none| A["Log all_limited, wait"] --> W
-    N -->|found| SW["Switch: save outgoing tokens,<br/>write the next account,<br/>mark active sessions for compact"]
-    SW --> W["Wake sessions stopped by the limit:<br/>compact"]
+    N -->|found| SW["Switch: save outgoing tokens,<br/>write the next account"]
+    SW --> W["Wake sessions stopped by the limit:<br/>type continue"]
     W --> RC["Remote Control: close dialogs,<br/>disconnect stale bridges,<br/>reconnect, background sessions"]
-    RC --> C["Compact other active sessions"]
-    C --> RS["Resume: type continue<br/>after the compaction"]
-    RS --> RN["Renew idle accounts every 6 h"]
+    RC --> RN["Renew idle accounts every 6 h"]
     RN --> T
 ```
 
@@ -84,7 +82,7 @@ It reads the entry's structured fields, never its text:
 
 - `apiError == "usage_limit_reached"` is a usage limit. `quotaLimits.resetsAt` is when it resets.
 - `error == "authentication_failed"` is an expired login.
-- `usageLimitNote == "wrap_up"` on a user entry is Claude Code telling the session its limit is reached and the turn ends on a grace allowance (`"release"` takes it back and counts for nothing). It counts as a usage limit at once, so the account rotates while the session wraps up, unless it comes within 15 minutes of a switch: sessions keep sending on the old login for minutes (377 s seen), so such a notice belongs to the account already left. It carries no reset time: the account is held for the 5 hour fallback until an error of a request still in flight tells the real one (`limit_reset_known`). The session that stopped on it is compacted and told to continue once it is idle.
+- `usageLimitNote == "wrap_up"` on a user entry is Claude Code telling the session its limit is reached and the turn ends on a grace allowance (`"release"` takes it back and counts for nothing). It counts as a usage limit at once, so the account rotates while the session wraps up, unless it comes within 15 minutes of a switch: sessions keep sending on the old login for minutes (377 s seen), so such a notice belongs to the account already left. It carries no reset time: the account is held for the 5 hour fallback until an error of a request still in flight tells the real one (`limit_reset_known`). The session that stopped on it is told to continue once it is idle.
 
 A reworded or translated message does not break detection. A short-lived 429 is not a quota limit and is ignored.
 
@@ -115,25 +113,15 @@ An account that sits unused can expire. Every 6 hours, each enrolled account tha
 
 ### Waking stopped sessions
 
-A session is stopped by the limit when its last turn is the usage-limit error. Once the config dir is on a healthy account, and either the switch came after the error or the limit's reset time has passed, claude-rotate:
+A session is stopped by the limit when its last turn is the usage-limit error, or it ended on a usage-limit notice the watcher saw. Once the config dir is on a healthy account, and either the switch came after the error or the limit's reset time has passed, claude-rotate types this into the session (`woke`):
 
-1. Types `/compact` into the session, asking the summary to keep what it was doing, what is done, what is pending and the next step (`woke`).
-2. Waits for a `compact_boundary` entry in the transcript.
-3. Types "Account rotated (claude-rotate) and the conversation compacted. Continue where you stopped." (`continued`).
+> Account rotated (claude-rotate). The rotation is not a new task and needs no status report. If this session published artifacts, republish each from its local file so it lives on the current account and give me the new links; if it published none, say nothing about artifacts. Then resume the work you were doing when the usage limit stopped you; that limit no longer applies. If no work was in progress (it was finished, or it waits for my answer), reply in one line naming what it waits for, and never call it finished while something waits for me.
 
-If the compaction does not show within 10 minutes, it logs `compact_missing` and sends the continue anyway.
+It waits while the input box is not empty (a draft or a dialog) and, with Remote Control on, until the session has a new bridge (see below). Each limit hit is told once: if the text does not submit (`type_failed`), it is not typed again; type `continue` yourself.
 
-### Compacting active sessions
+Nothing is compacted. A session that was working at the switch but was not stopped by the limit is not told to continue.
 
-A new account means a cold cache, and with Remote Control a new remote session with no history. So every interactive session that was **active** at the switch also gets `/compact` (`compact_asked`), without a continue. Active means busy, or its last turn ended less than 30 minutes before. Sessions idle for longer are left alone.
-
-A session is compacted only when all of these hold:
-
-- its status is `idle` or `shell` (a busy session waits for its turn to end);
-- its input box is empty (a draft or a dialog makes it wait);
-- with Remote Control on, it has a new bridge (see below).
-
-What the watcher still owes its sessions (compactions, continues, sessions a limit notice stopped) is saved in `pending.json` after every tick and taken back at start (`pending_restored`), so a restart or a crash forgets no session. A file from another boot is ignored: its process ids name other processes.
+What the watcher still owes its sessions (sessions a limit notice stopped, each session's bridge at the last switch) is saved in `pending.json` after every tick and taken back at start (`pending_restored`), so a restart or a crash forgets no session. A file from another boot is ignored: its process ids name other processes.
 
 ### Remote Control
 
@@ -166,9 +154,9 @@ Five seconds later each typed session is checked for a dialog:
 
 **Session names.** The command carries the session's title, so the remote session keeps the same name. That is the name you gave it (`/rename`, `--name`), else the latest title Claude Code generated (its `ai-title` entry). The name Claude Code derives from the directory (for example `myproject-81`) is never used. Titles are cleaned: control characters removed, whitespace collapsed, cut to 80 characters.
 
-**Background sessions.** A session sent to the background (`/bg`, `claude --bg`) runs in the Claude Code daemon with no terminal of its own. The daemon keeps its bridge in `<config-dir>/jobs/<id>/state.json`. When that bridge is missing or `bridgeOwnerAccountUuid` is another account, claude-rotate types `/remote-control <name>` into the `claude agents` view that has the session open. It finds the view by the session name on the separator line above the input box (`rc_reconnected_bg`). A background session not open in any agent view can't be reached, and it is never compacted.
+**Background sessions.** A session sent to the background (`/bg`, `claude --bg`) runs in the Claude Code daemon with no terminal of its own. The daemon keeps its bridge in `<config-dir>/jobs/<id>/state.json`. When that bridge is missing or `bridgeOwnerAccountUuid` is another account, claude-rotate types `/remote-control <name>` into the `claude agents` view that has the session open. It finds the view by the session name on the separator line above the input box (`rc_reconnected_bg`). A background session not open in any agent view can't be reached.
 
-**Order with wake and compact.** With Remote Control on, wake and compact wait for each session's new bridge, so the compacted summary is the first thing the new remote session shows. The registry still shows the old bridge for a few seconds after the switch; that one doesn't count.
+**Order with wake.** With Remote Control on, wake waits for each session's new bridge, so the continue is the first thing the new remote session shows. The registry still shows the old bridge for a few seconds after the switch; that one doesn't count.
 
 ### Reaching sessions: tmux and Orca
 
@@ -185,7 +173,7 @@ All typing goes into an empty input box only:
 3. While the text stays in the box, press Enter again, up to 4 times.
 4. If it never shows or never leaves, empty the box line by line (Ctrl+U, Backspace) and log `type_failed`. It is never left behind as a draft for you to send by accident.
 
-**Sessions with neither** (a plain terminal, an IDE, the desktop app) can't be typed into. For them, the switch itself still works: it rewrites the config dir's credentials they share, and token reconcile, limit detection and renewal work as usual. Nothing wakes, compacts or reconnects them. Type `continue` yourself after a switch, and run `/remote-control` yourself if you use it.
+**Sessions with neither** (a plain terminal, an IDE, the desktop app) can't be typed into. For them, the switch itself still works: it rewrites the config dir's credentials they share, and token reconcile, limit detection and renewal work as usual. Nothing wakes or reconnects them. Type `continue` yourself after a switch, and run `/remote-control` yourself if you use it.
 
 ### The state of an account
 
@@ -373,15 +361,12 @@ When a limit hits, the journal shows a sequence like:
 ... switch reason=limit config_dir=/home/you/.claude from=personal@example.com to=work@example.com
 ... rc_reconnected config_dir=/home/you/.claude panes=%3,orca:term-7
 ... woke config_dir=/home/you/.claude panes=%3
-... compact_asked config_dir=/home/you/.claude panes=orca:term-7
-... continued config_dir=/home/you/.claude panes=%3
 ```
 
 - `limit_hit`: a usage limit was found; `fallback=5h` means the entry had no reset time.
 - `switch`: the config dir moved to the next account.
 - `rc_reconnected`: `/remote-control` was typed into these sessions.
-- `woke` / `continued`: stopped sessions were compacted, then told to continue.
-- `compact_asked`: other active sessions were compacted.
+- `woke`: sessions the limit stopped were told to continue.
 - `type_failed`: text didn't submit in that session and the box was cleared (see [Troubleshooting](#troubleshooting)).
 
 All events are listed under [Log events](#log-events).
@@ -390,7 +375,7 @@ All events are listed under [Log events](#log-events).
 
 **A session shows "Login expired" or the log says `account_dead`.** The account's tokens were rejected. claude-rotate marks it `DEAD` in `status`, skips it from then on, and switches the config dir off it. Fix: log in again with `claude-rotate login` (or `/login` + `enroll` in a watched dir). Enrolling clears the dead mark. `claude-rotate check` also clears it if the stored tokens turn out to work. Common causes: the account was enrolled from an unwatched config dir that still has sessions, the same login was enrolled twice, or the account sat unused with the watcher stopped.
 
-**`type_failed` in the log.** The text never showed in the input box, or Enter didn't submit it after 4 tries. The box was emptied so nothing is left as a draft. Common causes: the session was slow to draw, a dialog took the keys, or you typed at the same moment. A Remote Control reconnect is retried with its usual backoff. A `/compact` is not retried: for a session stopped by the limit, the continue still goes out after 10 minutes (`compact_missing`); for other active sessions, type `/compact` yourself if you want it. For Orca sessions, check that `orca terminal read` works from the service's environment.
+**`type_failed` in the log.** The text never showed in the input box, or Enter didn't submit it after 4 tries. The box was emptied so nothing is left as a draft. Common causes: the session was slow to draw, a dialog took the keys, or you typed at the same moment. A Remote Control reconnect is retried with its usual backoff. The continue to a session the limit stopped is not retried: type `continue` in it yourself. For Orca sessions, check that `orca terminal read` works from the service's environment.
 
 **A session has no Remote Control after a switch.** This is often deliberate:
 
@@ -401,9 +386,9 @@ All events are listed under [Log events](#log-events).
 - It isn't in tmux or Orca, or it is a background session not open in any `claude agents` view.
 - `remoteControlAtStartup` isn't set in that config dir's `settings.json`.
 
-Stale-bridge disconnects and compactions also need a free session (`idle` or `shell`) and an empty box.
+Stale-bridge disconnects also need a free session (`idle` or `shell`) and an empty box.
 
-**A session was never compacted or continued.** With Remote Control on, wake and compact wait for the session's new bridge. If the bridge never comes back, they never run. Get the bridge back (see above) or type the commands yourself.
+**A session the limit stopped was never told to continue.** With Remote Control on, wake waits for the session's new bridge. If the bridge never comes back, it never runs. Get the bridge back (see above) or type `continue` yourself.
 
 **`renew_error`.** The renewal failed for a reason other than a rejected login: timeout (180 seconds), network, or `claude` not found on the service's `PATH`. It is retried on every tick until it works, so the line repeats. Run `claude-rotate check` to see the result per account.
 
@@ -425,7 +410,7 @@ Stale-bridge disconnects and compactions also need a free session (`idle` or `sh
 | `claude-rotate enroll [--config-dir DIR]` | Snapshot the account logged in to `DIR` (default `$CLAUDE_CONFIG_DIR` or `~/.claude`) into the vault, after checking the token's owner |
 | `claude-rotate status` | Account per watched config dir; for every account: available / limited until / dead, and token expiry. Never prints tokens |
 | `claude-rotate check` | Renew every idle account now, including limited and dead ones; exit code 1 if any fails |
-| `claude-rotate use EMAIL [--config-dir DIR]` | Switch a config dir to an account by hand. While the watcher runs, sessions stopped by a limit are woken; other active sessions are not compacted |
+| `claude-rotate use EMAIL [--config-dir DIR]` | Switch a config dir to an account by hand. While the watcher runs, sessions stopped by a limit are woken |
 | `claude-rotate watch [--interval SECONDS]` | The watch loop (default 15 seconds; 5 seconds while a post-switch guard is active) |
 
 ### Configuration and state files
@@ -446,7 +431,7 @@ Files claude-rotate reads or writes in each config dir:
 | `.credentials.json` | `claudeAiOauth` is read and replaced; other keys are kept |
 | `~/.claude.json` (default dir) or `<config-dir>/.claude.json` | `oauthAccount` is read and replaced; other keys are kept |
 | `settings.json` | `remoteControlAtStartup` is read |
-| `projects/**/*.jsonl` | transcripts: limit and login errors, `compact_boundary`, `bridge-session`, `ai-title`, hand disconnects |
+| `projects/**/*.jsonl` | transcripts: limit and login errors, `bridge-session`, `ai-title`, hand disconnects |
 | `sessions/<pid>.json` | session registry: `status`, `kind`, `sessionId`, `bridgeSessionId`, `name`, `nameSource` |
 | `jobs/<id>/state.json` | background sessions: `bridgeSessionId`, `bridgeOwnerAccountUuid`, `name` |
 
@@ -459,8 +444,6 @@ Files claude-rotate reads or writes in each config dir:
 | In-flight grace for limit errors after a switch | 90 s |
 | Limit without `resetsAt` | 5 h |
 | Idle-account renewal | every 6 h, 180 s timeout |
-| "Active" session for compaction | busy, or last turn within 30 min |
-| Wait for compaction before continuing anyway | 10 min |
 | Remote Control settle after a switch | 20 s |
 | Bridge missing before reconnecting | 60 s |
 | Reconnect retry | 30 s, doubling up to 30 min |
@@ -486,10 +469,7 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 | `guard_restored` | a token of another account was filed under its owner and the right one put back |
 | `guard_account_restored` | `oauthAccount` was put back during the post-switch guard |
 | `owner_unresolved` / `owner_not_enrolled` | a live token's owner couldn't be checked / isn't enrolled; nothing written |
-| `woke` | `/compact` typed into sessions stopped by the limit |
-| `continued` | "continue" typed after the compaction |
-| `compact_missing` | no compaction 10 min after `/compact`; continued anyway |
-| `compact_asked` | `/compact` typed into other active sessions |
+| `woke` | the continue text typed into sessions stopped by the limit |
 | `rc_reconnected` / `rc_reconnected_bg` | `/remote-control` typed into sessions / agent views of background sessions |
 | `rc_already_on` | `/remote-control` answered with a dialog (`dialog=connected` or `not-connected`) |
 | `rc_dialog_closed` | leftover Remote Control dialogs closed |
@@ -504,9 +484,8 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 
 - **The switch applies to the whole config dir.** Every session sharing a `CLAUDE_CONFIG_DIR` moves together.
 - **Typing can collide with you.** It waits while the box holds a draft, but if you start typing in the same second, the two can mix. Every nudge counts as a normal turn on the new account.
-- **Compaction costs quota.** Every active session is compacted after every rotation. That reads its whole context once on the new account, often with a cold cache. Later turns then run on the short summary.
-- **Busy sessions are compacted late.** A busy session gets Remote Control back right away, but is compacted only when its turn ends.
-- **Background sessions need an agent view open**, and they are not compacted.
+- **The first turn after a rotation runs on a cold cache.** The new account reads the whole context once.
+- **Background sessions need an agent view open.**
 - **The generated title can be old.** A session you never named shows the title Claude Code generated, which can stay from an earlier topic. Use `/rename` to control it.
 - **Dead accounts stay dead** until you enroll them again or a renewal or refresh succeeds.
 - **It depends on Claude Code's file formats.** Detection reads `apiError`, `error` and `quotaLimits.resetsAt`; Remote Control reads `sessions/<pid>.json`, `jobs/<id>/state.json` and screen text such as "Esc to continue" and "Disconnect this session". If an update renames them, that part stops until the code is updated.

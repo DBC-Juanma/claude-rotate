@@ -33,17 +33,12 @@ TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 LIMIT_ERROR = "usage_limit_reached"
 AUTH_ERROR = "authentication_failed"
-COMPACT_TEXT = ("/compact Account rotated (claude-rotate). Keep what this session was doing, what is done, what is pending "
-                "and the next step, and the local file and URL of every artifact this session published.")
-CONTINUE_TEXT = ("Account rotated (claude-rotate) and the conversation compacted. The rotation is not a new task and "
+CONTINUE_TEXT = ("Account rotated (claude-rotate). The rotation is not a new task and "
                  "needs no status report. If this session published artifacts, republish each from its local file so it "
                  "lives on the current account and give me the new links; if it published none, say nothing about "
                  "artifacts. Then resume the work you were doing when the usage limit stopped you; that limit no longer "
                  "applies. If no work was in progress (it was finished, or it waits for my answer), reply in one line "
                  "naming what it waits for, and never call it finished while something waits for me.")
-ACTIVE_WINDOW = 30 * 60
-COMPACT_WAIT = 10 * 60
-COMPACT_MARK = b'"compact_boundary"'
 NAMED = ("user", "auto")
 POLL = 0.5
 TYPE_POLLS = 6
@@ -683,11 +678,6 @@ def is_idle(line: Optional[str]) -> bool:
     return bool(e.get("isApiErrorMessage")) or msg.get("stop_reason") in IDLE_STOPS
 
 
-def is_active(info: dict, now: float) -> bool:
-    """Whether a session is busy, or its status last changed (its last turn ended) within ACTIVE_WINDOW seconds."""
-    return info.get("status") == "busy" or (info.get("statusUpdatedAt") or 0) / 1000 >= now - ACTIVE_WINDOW
-
-
 def transcript_path(cd: str, sid: Optional[str]) -> Optional[str]:
     """The transcript of session sid under cd, or None."""
     found = glob.glob(os.path.join(cd, "projects", "*", f"{sid}.jsonl")) if sid else []
@@ -817,8 +807,6 @@ class Rotator:
         self.auth_hits: dict = {}
         self.rc_dialogs: set = set()
         self.rc_typed: dict = {}
-        self.compact_due: dict = {}
-        self.continue_due: dict = {}
         self.old_bridge: dict = {}
         self.owners: dict = {}
         self.owner_checked: dict = {}
@@ -834,12 +822,10 @@ class Rotator:
         self.load_pending()
 
     def pending(self) -> dict:
-        """What the watcher still owes its sessions, as JSON: the compactions and continues due, the sessions a
-        usage-limit notice stopped and each session's bridge at the last switch."""
+        """What the watcher still owes its sessions, as JSON: the sessions a usage-limit notice stopped and each
+        session's bridge at the last switch."""
         return {
             "boot": boot_id(),
-            "compact_due": {cd: sorted(pids) for cd, pids in self.compact_due.items() if pids},
-            "continue_due": {cd: {str(pid): list(v) for pid, v in due.items()} for cd, due in self.continue_due.items() if due},
             "noted": {cd: dict(paths) for cd, paths in self.noted.items() if paths},
             "old_bridge": {str(pid): bridge for pid, bridge in self.old_bridge.items()},
         }
@@ -849,14 +835,11 @@ class Rotator:
         held = read_json(self.ctx.root / PENDING_FILE, {}) or {}
         if held.get("boot") != boot_id():
             return
-        self.compact_due = {cd: set(pids) for cd, pids in held.get("compact_due", {}).items()}
-        self.continue_due = {cd: {int(pid): tuple(v) for pid, v in due.items()} for cd, due in held.get("continue_due", {}).items()}
         self.noted = {cd: dict(paths) for cd, paths in held.get("noted", {}).items()}
         self.old_bridge = {int(pid): bridge for pid, bridge in held.get("old_bridge", {}).items()}
         self.saved = self.pending()
-        if self.compact_due or self.continue_due or self.noted:
-            self.ctx.log("pending_restored", compact=sum(map(len, self.compact_due.values())),
-                         resume=sum(map(len, self.continue_due.values())), noted=sum(map(len, self.noted.values())))
+        if self.noted:
+            self.ctx.log("pending_restored", noted=sum(map(len, self.noted.values())))
 
     def save_pending(self) -> None:
         """Write what is owed when it changed since the last write."""
@@ -960,21 +943,21 @@ class Rotator:
             self.ctx.log("rc_disconnected_by_hand", transcript=path)
 
     def wake(self, cd: str) -> list:
-        """Compact each tmux session of cd whose last turn is a usage-limit error that is resolved, or ended on a
-        usage-limit notice this watcher saw and that is resolved, while cd is on a healthy account; resume tells it to
-        continue once the compaction is in its transcript.
+        """Tell each tmux session of cd to continue (CONTINUE_TEXT) when its last turn is a usage-limit error that is
+        resolved, or ended on a usage-limit notice this watcher saw and that is resolved, while cd is on a healthy
+        account. Returns the panes told.
 
         A limit error is resolved when cd switched after it (on_limit's in-flight grace included) or when the limit it
-        reports has reset. Any other error, such as a failed login, gets nothing. A session already waiting for resume
-        is not compacted again. A session that should run Remote Control waits for its new bridge (reconnect brings it
-        up), so the compaction is the first thing the new remote session shows.
+        reports has reset. Any other error, such as a failed login, gets nothing. Each limit hit is told once. A session
+        that should run Remote Control waits for its new bridge (reconnect brings it up), so the continue is the first
+        thing the new remote session shows.
         """
         ctx, woken = self.ctx, []
         st = load_state(ctx)
         cur = current_email(cd)
         if not cur or is_limited(st, cur, ctx.now()) or is_dead(st, cur):
             return woken
-        switched, pending = st["switched_at"].get(cd, 0), self.continue_due.get(cd, {})
+        switched = st["switched_at"].get(cd, 0)
         noted, live = self.noted.setdefault(cd, {}), set()
         for p in ctx.list_procs():
             if os.path.normpath(p.config_dir) != os.path.normpath(cd) or not p.pane:
@@ -982,7 +965,7 @@ class Rotator:
             path = session_transcript(cd, p.pid)
             key = os.path.normpath(path) if path else None
             live.add(key)
-            if p.pane in woken or p.pid in pending:
+            if p.pane in woken:
                 continue
             line = last_turn_entry(path) if path else None
             hit = entry_error(line) if line else None
@@ -999,12 +982,9 @@ class Rotator:
                 continue
             if not self.rc_ready(cd, p.pid, session_info(cd, p.pid)) or not prompt_empty(ctx.tmux_capture(p)):
                 continue
-            offset = os.path.getsize(path)
-            self.type_line(p, COMPACT_TEXT)
+            self.type_line(p, CONTINUE_TEXT)
             self.woken.add(hit.uuid or path)
             noted.pop(key, None)
-            self.compact_due.get(cd, set()).discard(p.pid)
-            self.continue_due.setdefault(cd, {})[p.pid] = (path, offset, ctx.now())
             woken.append(p.pane)
         for key in [key for key in noted if key not in live]:
             del noted[key]
@@ -1180,71 +1160,6 @@ class Rotator:
             ctx.log("rc_stale_disconnected", config_dir=cd, panes=",".join(done))
         return done
 
-    def compact(self, cd: str) -> list:
-        """Run /compact in each session of cd that was active at the last switch, once its prompt is free.
-
-        A session waits while it is busy, while its new Remote Control bridge is not up yet (so the compaction is the
-        first thing the remote session shows), and while its input box holds a draft or a dialog. resume tells it to
-        continue once the compaction is in its transcript. Returns the panes.
-        """
-        ctx, asked = self.ctx, []
-        due = self.compact_due.get(cd)
-        if not due:
-            return asked
-        alive = {p.pid: p for p in ctx.list_procs() if os.path.normpath(p.config_dir) == os.path.normpath(cd) and p.pane}
-        due &= set(alive)
-        pending = self.continue_due.setdefault(cd, {})
-        for pid in sorted(due):
-            p, info = alive[pid], session_info(cd, pid)
-            if pid in pending or info.get("kind") != "interactive" or info.get("status") not in PROMPT_FREE or not self.rc_ready(cd, pid, info):
-                continue
-            path = session_transcript(cd, pid)
-            line = last_turn_entry(path) if path else None
-            hit = entry_error(line) if line else None
-            if not path or hit and hit.kind == "limit" or os.path.normpath(path) in self.noted.get(cd, {}):
-                continue
-            if not prompt_empty(ctx.tmux_capture(p)):
-                continue
-            offset = os.path.getsize(path)
-            self.type_line(p, COMPACT_TEXT)
-            due.discard(pid)
-            pending[pid] = (path, offset, ctx.now())
-            asked.append(p.pane)
-        if asked:
-            ctx.log("compact_asked", config_dir=cd, panes=",".join(asked))
-        return asked
-
-    def resume(self, cd: str) -> list:
-        """Tell each session wake or compact compacted to continue, once its transcript holds the compaction and its prompt is free.
-
-        A compaction that has not shown up COMPACT_WAIT seconds after /compact was typed is logged and the session is
-        told to continue anyway, so a failed /compact does not leave it stopped. Returns the panes told.
-        """
-        ctx, told = self.ctx, []
-        due = self.continue_due.get(cd)
-        if not due:
-            return told
-        alive = {p.pid: p for p in ctx.list_procs() if os.path.normpath(p.config_dir) == os.path.normpath(cd) and p.pane}
-        for pid in [pid for pid in due if pid not in alive]:
-            del due[pid]
-        for pid in sorted(due):
-            p, (path, offset, sent_at) = alive[pid], due[pid]
-            if session_info(cd, pid).get("status") not in PROMPT_FREE or not prompt_empty(ctx.tmux_capture(p)):
-                continue
-            with open(path, "rb") as fh:
-                fh.seek(offset)
-                compacted = COMPACT_MARK in fh.read()
-            if not compacted:
-                if ctx.now() - sent_at < COMPACT_WAIT:
-                    continue
-                ctx.log("compact_missing", config_dir=cd, pane=p.pane)
-            self.type_line(p, CONTINUE_TEXT)
-            del due[pid]
-            told.append(p.pane)
-        if told:
-            ctx.log("continued", config_dir=cd, panes=",".join(told))
-        return told
-
     def dismiss_rc_dialogs(self, cd: str) -> list:
         """Close a Remote Control dialog that is still open on the next tick: the one of a connected session, or the
         "Remote Control isn't connected" one /remote-control opens while the old bridge is still switching off.
@@ -1324,8 +1239,6 @@ class Rotator:
             self.old_bridge[p.pid] = info.get("bridgeSessionId")
             self.rc_connected.discard(p.pid)
             self.rc_tries.pop(p.pid, None)
-            if info.get("kind") == "interactive" and is_active(info, ctx.now()):
-                self.compact_due.setdefault(cd, set()).add(p.pid)
         self.baseline(cd)
         self.wake(cd)
         return True
@@ -1441,8 +1354,6 @@ class Rotator:
             self.disconnect_stale(cd)
             self.reconnect(cd)
             self.reconnect_bg(cd)
-            self.compact(cd)
-            self.resume(cd)
         self.save_pending()
         renew_due(self.ctx)
 
