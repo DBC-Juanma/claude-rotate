@@ -2,6 +2,7 @@
 """claude-rotate: rotate the Claude Code login across several accounts when one hits its usage limit."""
 import argparse
 import contextlib
+import ctypes
 import datetime as dt
 import fcntl
 import glob
@@ -1393,6 +1394,12 @@ def default_dir() -> str:
     return os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or DEFAULT_CONFIG_DIR)
 
 
+def name_process(name: str) -> None:
+    """Set this process's comm to `name`, which earlyoom's --prefer/--avoid patterns match instead of python3."""
+    if ctypes.CDLL(None, use_errno=True).prctl(15, name.encode(), 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), f"prctl(PR_SET_NAME, {name!r}) failed")
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="claude-rotate")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1420,6 +1427,7 @@ def main(argv=None) -> None:
     elif a.cmd == "use":
         switch(ctx, os.path.normpath(a.config_dir or default_dir()), a.email)
     elif a.cmd == "watch":
+        name_process("claude-rotate")
         Rotator(ctx).run(a.interval)
 
 
