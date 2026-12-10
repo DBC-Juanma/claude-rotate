@@ -244,6 +244,7 @@ Description=Rotate Claude Code logins across accounts on usage limits
 
 [Service]
 Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/claude-rotate watch
 Restart=always
 RestartSec=5
@@ -263,7 +264,7 @@ Without a clone, paste the unit above into that file.
 
 `ExecStart` points at `~/.local/bin/claude-rotate`, where the copy, `uv tool install` and pipx put it. Edit it if yours is elsewhere.
 
-The service calls `claude`, `tmux` and `pgrep` by name. They must be on the service's `PATH`. Check with `systemctl --user show-environment`. If `claude` lives in `~/.local/bin` and that is missing, add a line such as `Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin` under `[Service]`.
+The service calls `claude`, `tmux` and `pgrep` by name, so the unit sets its own `PATH`. The user manager starts the service at boot, before a login adds `~/.local/bin` to its environment, so `systemctl --user show-environment` can list a `PATH` the service never got. If `claude` or `tmux` lives elsewhere, add that folder to the unit's `PATH` line.
 
 Don't start the service yet. Enroll the accounts first.
 
