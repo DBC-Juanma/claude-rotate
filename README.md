@@ -31,9 +31,9 @@ claude-rotate does all of this for you. It keeps one token slot per account (the
 
 1. **Reconcile.** If the live tokens in `.credentials.json` changed, ask the OAuth profile endpoint who owns them and file them in that account's slot. Put the right account back if they belong to another one.
 2. **Scan.** Read the transcript lines appended since the last tick. Look for usage-limit errors, login errors and hand disconnects of Remote Control.
-3. **Drop a dead login.** If the live login has no usable tokens, or a session reported an expired login, mark the account dead and switch.
+3. **Leave a refused login.** If the live login has no usable tokens, or a session reported that the login cannot serve Claude Code, mark the account failed and switch at once.
 4. **Switch on a limit**, or **recover**: if the current account is still limited and another one is free, switch to it.
-5. **Wake** the sessions the limit stopped: tell them to continue.
+5. **Wake** the sessions the limit or the refused login stopped: tell them to continue.
 6. **Remote Control**: close leftover dialogs, disconnect bridges owned by the old account, reconnect `/remote-control`, reconnect background sessions.
 
 Sessions the limit did not stop are not told to continue.
@@ -44,8 +44,8 @@ After every config dir, it **renews** idle accounts that are due (every 6 hours 
 flowchart TD
     T(["tick, every 15 s"]) --> R["Reconcile: file live tokens<br/>under their real owner"]
     R --> S["Scan new transcript lines"]
-    S --> D{"Live login dead?"}
-    D -->|yes| DD["Mark account dead"] --> N
+    S --> D{"Live login refused?"}
+    D -->|yes| DD["Mark account failed"] --> N
     D -->|no| L{"New usage limit?"}
     L -->|yes| LM["Mark account limited<br/>until resetsAt, or 5 h"] --> N
     L -->|no| RV{"Current account limited<br/>and another one free?"}
@@ -81,7 +81,7 @@ Claude Code writes a synthetic error entry to the session transcript when a requ
 It reads the entry's structured fields, never its text:
 
 - `apiError == "usage_limit_reached"` is a usage limit. `quotaLimits.resetsAt` is when it resets.
-- `error == "authentication_failed"` is an expired login.
+- `error == "authentication_failed"` or `apiErrorStatus` 401 or 403 is a login that cannot serve Claude Code: an expired login, or an organization that disabled subscription access (`oauth_org_not_allowed`).
 - `usageLimitNote == "wrap_up"` on a user entry is Claude Code telling the session its limit is reached and the turn ends on a grace allowance (`"release"` takes it back and counts for nothing). It counts as a usage limit at once, so the account rotates while the session wraps up, unless it comes within 15 minutes of a switch: sessions keep sending on the old login for minutes (377 s seen), so such a notice belongs to the account already left. It carries no reset time: the account is held for the 5 hour fallback until an error of a request still in flight tells the real one (`limit_reset_known`). The session that stopped on it is told to continue once it is idle.
 
 A reworded or translated message does not break detection. A short-lived 429 is not a quota limit and is ignored.
@@ -92,7 +92,7 @@ When the watcher starts, or a config dir is added, it skips everything already i
 
 ### Switching
 
-A switch picks the next account in `order` (round-robin), skipping accounts that are limited, dead, or have no usable tokens. Then it:
+A switch picks the next account in `order` (round-robin), skipping accounts that are limited, failed, or have no usable tokens. Then it:
 
 1. Saves the outgoing account's live tokens to its slot.
 2. Writes the target's `claudeAiOauth` into `<config-dir>/.credentials.json`.
@@ -105,10 +105,10 @@ When every account is limited, it logs `all_limited` with the earliest reset and
 
 ### Keeping tokens fresh
 
-An account that sits unused can expire. Every 6 hours, each enrolled account that is not live on a watched config dir, not limited and not dead gets a one-word `claude -p` call. The call runs in a throwaway config dir, so the tokens refresh there and are copied into the vault. Your real config dirs are not touched.
+An account that sits unused can expire. Every 6 hours, each enrolled account that is not live on a watched config dir gets a one-word `claude -p` call. The call runs in a throwaway config dir, so the tokens refresh there and are copied into the vault. Your real config dirs are not touched.
 
 - Success: `renewed` with the new expiry.
-- The throwaway transcript shows `error == "authentication_failed"`: the account is marked dead (`account_dead`).
+- The server refuses the refresh token: the account is marked failed (`account_dead`). A failed account is tried again 6 hours after it failed.
 - Anything else (timeout, no `claude` binary, network): `renew_error`. The last-renewal time is only set on success, so a failing account is retried on every tick until it works.
 
 ### Waking stopped sessions
@@ -185,12 +185,12 @@ stateDiagram-v2
     Limited --> Available: resetsAt passes (5 h without one)
     Live --> Available: switched away
     Available --> Available: renewed every 6 h while idle
-    Live --> Dead: authentication_failed or no usable tokens
-    Available --> Dead: renewal fails with authentication_failed
-    Dead --> Available: enroll again, or a renewal or refresh succeeds
+    Live --> Failed: refused login (401/403) or no usable tokens
+    Available --> Failed: renewal refused
+    Failed --> Available: enroll again, or a renewal (tried every 6 h) or refresh succeeds
 ```
 
-`Live` is the account a config dir is on. A limited or dead account is skipped when choosing the next one.
+`Live` is the account a config dir is on. A limited or failed account is skipped when choosing the next one. No account is ever removed from the rotation.
 
 ## What you need to make it work
 
@@ -341,7 +341,7 @@ Start Claude Code in a tmux pane or in an Orca terminal. Sessions elsewhere stil
 
 ```bash
 claude-rotate status   # never prints tokens
-claude-rotate check    # renews every idle account now; exit code 1 if any is dead or failing
+claude-rotate check    # renews every idle account now; exit code 1 if any failed
 ```
 
 `status` prints the account and subscription type per config dir, then the state of every account:
@@ -352,7 +352,7 @@ config dirs:
 accounts:
   personal@example.com: available; token expires 2026-01-06 05:10:42
   work@example.com: limited until 2026-01-05 23:00:00; token expires 2026-01-06 04:58:10
-  old@example.com: DEAD since 2026-01-04 10:00:00: <reason>; token expires 2026-01-03 09:00:00
+  old@example.com: FAILED since 2026-01-04 10:00:00, tried again 2026-01-04 16:00:00: <reason>; token expires 2026-01-03 09:00:00
 ```
 
 When a limit hits, the journal shows a sequence like:
@@ -374,7 +374,7 @@ All events are listed under [Log events](#log-events).
 
 ## Troubleshooting
 
-**A session shows "Login expired" or the log says `account_dead`.** The account's tokens were rejected. claude-rotate marks it `DEAD` in `status`, skips it from then on, and switches the config dir off it. Fix: log in again with `claude-rotate login` (or `/login` + `enroll` in a watched dir). Enrolling clears the dead mark. `claude-rotate check` also clears it if the stored tokens turn out to work. Common causes: the account was enrolled from an unwatched config dir that still has sessions, the same login was enrolled twice, or the account sat unused with the watcher stopped.
+**A session shows "Login expired", "Your organization has disabled Claude subscription access", or the log says `account_dead`.** The account's login was refused. claude-rotate marks it `FAILED` in `status`, switches the config dir off it at once, tells the stopped session to continue, and tries the account again 6 hours later: a renewal that works puts it back in the rotation. If its refresh token expired, log in again with `claude-rotate login` (or `/login` + `enroll` in a watched dir). Enrolling clears the mark. `claude-rotate check` also clears it if the stored tokens turn out to work. Common causes: the account was enrolled from an unwatched config dir that still has sessions, the same login was enrolled twice, or the account sat unused with the watcher stopped.
 
 **`type_failed` in the log.** The text never showed in the input box, or Enter didn't submit it after 4 tries. The box was emptied so nothing is left as a draft. Common causes: the session was slow to draw, a dialog took the keys, or you typed at the same moment. A Remote Control reconnect is retried with its usual backoff. The continue to a session the limit stopped is not retried: type `continue` in it yourself. For Orca sessions, check that `orca terminal read` works from the service's environment.
 
@@ -409,8 +409,8 @@ Stale-bridge disconnects also need a free session (`idle` or `shell`) and an emp
 |---|---|
 | `claude-rotate login [--email EMAIL]` | Log in to an account in a throwaway config dir and enroll it |
 | `claude-rotate enroll [--config-dir DIR]` | Snapshot the account logged in to `DIR` (default `$CLAUDE_CONFIG_DIR` or `~/.claude`) into the vault, after checking the token's owner |
-| `claude-rotate status` | Account per watched config dir; for every account: available / limited until / dead, and token expiry. Never prints tokens |
-| `claude-rotate check` | Renew every idle account now, including limited and dead ones; exit code 1 if any fails |
+| `claude-rotate status` | Account per watched config dir; for every account: available / limited until / failed (and when it is tried again), and token expiry. Never prints tokens |
+| `claude-rotate check` | Renew every idle account now, including limited and failed ones; exit code 1 if any fails |
 | `claude-rotate use EMAIL [--config-dir DIR]` | Switch a config dir to an account by hand. While the watcher runs, sessions stopped by a limit are woken |
 | `claude-rotate watch [--interval SECONDS]` | The watch loop (default 15 seconds; 5 seconds while a post-switch guard is active) |
 
@@ -422,7 +422,7 @@ State lives in `$XDG_CONFIG_HOME/claude-rotate` (default `~/.config/claude-rotat
 |---|---|
 | `config.json` | `config_dirs`: the config dirs to watch; `order`: the rotation order of enrolled emails |
 | `accounts/<email>.json` | the vault: tokens (`claudeAiOauth`) and account info (`oauthAccount`) per account |
-| `state.json` | `limited` (limited-until times), `dead`, `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
+| `state.json` | `limited` (limited-until times), `dead` (failed accounts), `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
 | `lock` | inter-process lock shared by the watcher and the commands |
 
 Files claude-rotate reads or writes in each config dir:
@@ -488,7 +488,7 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 - **The first turn after a rotation runs on a cold cache.** The new account reads the whole context once.
 - **Background sessions need an agent view open.**
 - **The generated title can be old.** A session you never named shows the title Claude Code generated, which can stay from an earlier topic. Use `/rename` to control it.
-- **Dead accounts stay dead** until you enroll them again or a renewal or refresh succeeds.
+- **A failed account waits 6 hours** before it is tried again, even if the cause went away sooner. `claude-rotate check` tries every account now.
 - **It depends on Claude Code's file formats.** Detection reads `apiError`, `error` and `quotaLimits.resetsAt`; Remote Control reads `sessions/<pid>.json`, `jobs/<id>/state.json` and screen text such as "Esc to continue" and "Disconnect this session". If an update renames them, that part stops until the code is updated.
 - **Detection isn't instant.** It polls every 15 seconds.
 - **Renewal uses a bit of quota:** one tiny `claude -p` prompt per idle account every 6 hours.

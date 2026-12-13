@@ -34,6 +34,7 @@ TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 LIMIT_ERROR = "usage_limit_reached"
 AUTH_ERROR = "authentication_failed"
+REFUSED_STATUSES = (401, 403)
 CONTINUE_TEXT = ("Account rotated (claude-rotate). The rotation is not a new task and "
                  "needs no status report. If this session published artifacts, republish each from its local file so it "
                  "lives on the current account and give me the new links; if it published none, say nothing about "
@@ -396,7 +397,7 @@ def switch(ctx: Ctx, cd: str, target: str, reason: str = "use") -> None:
             raise SystemExit(f"account {target} has no usable tokens; log in again and run enroll")
         dead = load_state(ctx)["dead"].get(target)
         if dead:
-            raise SystemExit(f"account {target} is dead ({dead['reason']}); log in again and run enroll")
+            raise SystemExit(f"account {target} failed ({dead['reason']}); it is tried again on its next renewal, or log in again and run enroll")
         prev = current_email(cd)
         live = live_oauth(cd)
         if prev and prev != target and live and load_slot(ctx, prev):
@@ -484,12 +485,21 @@ def _mark_dead(ctx: Ctx, email: str, reason: str) -> str:
     return "dead"
 
 
+def last_try(st: dict, email: str) -> float:
+    """When the account last renewed or last failed."""
+    return max(st["renewed"].get(email, 0), (st["dead"].get(email) or {}).get("checked", 0))
+
+
 def renew_due(ctx: Ctx, force: bool = False) -> dict:
-    """Renew every idle (non-live) enrolled account that is due (all of them when force); return {email: result}."""
+    """Renew every idle (non-live) enrolled account that is due (all of them when force); return {email: result}.
+
+    A failed account stays enrolled and is tried again RENEW_EVERY after it failed; a renewal that works puts it back
+    in the rotation.
+    """
     with ctx.lock():
         cfg, st, live = load_config(ctx), load_state(ctx), live_emails(ctx)
         due = [e for e in cfg["order"] if e not in live and load_slot(ctx, e) is not None and
-               (force or (not is_dead(st, e) and ctx.now() - st["renewed"].get(e, 0) >= RENEW_EVERY))]
+               (force or ctx.now() - last_try(st, e) >= RENEW_EVERY)]
     return {e: renew(ctx, e) for e in due}
 
 
@@ -520,7 +530,9 @@ def entry_ts(e: dict) -> Optional[float]:
 
 
 def entry_error(line: str) -> Optional[Hit]:
-    """Return a Hit when this transcript line is Claude Code's own usage-limit ('limit') or login ('auth') error, else None.
+    """Return a Hit when this transcript line is Claude Code's own usage-limit ('limit') error, or an error saying the login
+    cannot serve Claude Code ('auth': an expired login, or a 401/403 such as an organization that disabled subscription
+    access), else None.
 
     Read from the structured fields Claude Code writes on the entry (apiError, error, quotaLimits), never from its text.
     """
@@ -533,7 +545,8 @@ def entry_error(line: str) -> Optional[Hit]:
     msg = e.get("message") if isinstance(e.get("message"), dict) else {}
     if msg.get("model") != "<synthetic>":
         return None
-    kind = "limit" if e.get("apiError") == LIMIT_ERROR else "auth" if e.get("error") == AUTH_ERROR else None
+    refused = e.get("error") == AUTH_ERROR or e.get("apiErrorStatus") in REFUSED_STATUSES
+    kind = "limit" if e.get("apiError") == LIMIT_ERROR else "auth" if refused else None
     if kind is None:
         return None
     content = msg.get("content")
@@ -949,7 +962,7 @@ class Rotator:
         account. Returns the panes told.
 
         A limit error is resolved when cd switched after it (on_limit's in-flight grace included) or when the limit it
-        reports has reset. Any other error, such as a failed login, gets nothing. Each limit hit is told once. A session
+        reports has reset; a refused login ('auth') only when cd switched after it. Each limit hit is told once. A session
         that should run Remote Control waits for its new bridge (reconnect brings it up), so the continue is the first
         thing the new remote session shows.
         """
@@ -976,7 +989,7 @@ class Rotator:
                     del noted[key]
                 else:
                     hit = hit._replace(resets=noted[key] or None)
-            if not hit or hit.kind != "limit" or (hit.uuid or path) in self.woken:
+            if not hit or (hit.uuid or path) in self.woken:
                 continue
             grace = NOTE_GRACE if hit.note else INFLIGHT_GRACE
             if not (hit.ts is not None and hit.ts <= switched + grace or hit.resets and hit.resets <= ctx.now()):
@@ -1384,7 +1397,8 @@ def status(ctx: Ctx) -> None:
     for email in list(dict.fromkeys(cfg["order"] + list(slots))):
         s = slots.get(email)
         dead = st["dead"].get(email)
-        lim = f"DEAD since {fmt_ts(dead['since'])}: {dead['reason']}" if dead else f"limited until {fmt_ts(st['limited'][email])}" if is_limited(st, email, now) else "available"
+        lim = (f"FAILED since {fmt_ts(dead['since'])}, tried again {fmt_ts(last_try(st, email) + RENEW_EVERY)}: "
+               f"{dead['reason']}") if dead else f"limited until {fmt_ts(st['limited'][email])}" if is_limited(st, email, now) else "available"
         exp = (s or {}).get("claudeAiOauth", {}).get("expiresAt")
         exp_s = f"token expires {fmt_ts(exp / 1000)}" if exp else "token expiry unknown"
         print(f"  {email}: {lim}; {exp_s}" + ("" if s else "; NOT ENROLLED"), file=ctx.out)
