@@ -188,9 +188,26 @@ stateDiagram-v2
     Live --> Failed: refused login (401/403) or no usable tokens
     Available --> Failed: renewal refused
     Failed --> Available: enroll again, or a renewal (tried every 6 h) or refresh succeeds
+    Available --> Failed: the accounts page reader is refused (401/403)
+    Failed --> Available: the reader that failed it reads it again
 ```
 
 `Live` is the account a config dir is on. A limited or failed account is skipped when choosing the next one. No account is ever removed from the rotation.
+
+### The accounts page
+
+`claude-rotate watch` serves a page at http://127.0.0.1:8790 (`--port` to change it; it listens on 127.0.0.1 only). It refreshes every 5 seconds and shows, for every enrolled account:
+
+- its state: active on a config dir, available, limited until a time, or `FAILED` since a time with the reason and when it is tried again;
+- its seat (`seat_tier` from the OAuth profile: `team_tier_1` with a Claude Code seat, `unassigned` without one);
+- the 5-hour, weekly and weekly scoped limits with their percent and reset time (`not started` while a window has not begun);
+- when its token expires, how old the last reading is, and the last error reading it.
+
+Under each active account it lists the sessions on that config dir: process id, tmux or Orca pane, title and status. Times are in local time. `/api/accounts` returns the same data as JSON; neither ever contains a token.
+
+A reader thread reads each account's profile and usage about every 60 seconds with the live token of a config dir that holds it, else the vault's. It never refreshes a token (that is the renewal's job): an expired one is not sent and the account shows `token expired`. A rate limit (429) or a network error keeps the last values, records the error and backs off (`Retry-After`, else doubling up to 15 minutes). Nothing is guessed: a value never read shows as `unknown`.
+
+The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for_organization`, an account without a seat) marks the account failed (`account_dead by=probe`), so it is skipped, and a config dir on it moves to the next account on the next tick. When that account reads again it is put back (`account_recovered`). A failure the reader did not find, such as an expired refresh token, is not cleared this way.
 
 ## What you need to make it work
 
@@ -240,7 +257,8 @@ Then add the systemd user unit. It is `contrib/claude-rotate.service`:
 
 ```ini
 [Unit]
-Description=Rotate Claude Code logins across accounts on usage limits
+Description=Rotate Claude Code logins across accounts on usage limits (:8790)
+Documentation=http://127.0.0.1:8790
 
 [Service]
 Type=simple
@@ -331,7 +349,7 @@ systemctl --user enable --now claude-rotate
 journalctl --user -u claude-rotate -f
 ```
 
-The first line is `watch_start interval=15`.
+The first lines are `accounts_page url=http://127.0.0.1:8790` and `watch_start interval=15`. Open the [accounts page](#the-accounts-page) at that address.
 
 ### 7. Run sessions inside tmux or Orca
 
@@ -412,7 +430,7 @@ Stale-bridge disconnects also need a free session (`idle` or `shell`) and an emp
 | `claude-rotate status` | Account per watched config dir; for every account: available / limited until / failed (and when it is tried again), and token expiry. Never prints tokens |
 | `claude-rotate check` | Renew every idle account now, including limited and failed ones; exit code 1 if any fails |
 | `claude-rotate use EMAIL [--config-dir DIR]` | Switch a config dir to an account by hand. While the watcher runs, sessions stopped by a limit are woken |
-| `claude-rotate watch [--interval SECONDS]` | The watch loop (default 15 seconds; 5 seconds while a post-switch guard is active) |
+| `claude-rotate watch [--interval SECONDS] [--port PORT]` | The watch loop (default 15 seconds; 5 seconds while a post-switch guard is active), and the [accounts page](#the-accounts-page) on 127.0.0.1:`PORT` (default 8790) |
 
 ### Configuration and state files
 
@@ -422,7 +440,7 @@ State lives in `$XDG_CONFIG_HOME/claude-rotate` (default `~/.config/claude-rotat
 |---|---|
 | `config.json` | `config_dirs`: the config dirs to watch; `order`: the rotation order of enrolled emails |
 | `accounts/<email>.json` | the vault: tokens (`claudeAiOauth`) and account info (`oauthAccount`) per account |
-| `state.json` | `limited` (limited-until times), `dead` (failed accounts), `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
+| `state.json` | `limited` (limited-until times), `dead` (failed accounts; `by=probe` when the accounts page reader failed it), `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
 | `lock` | inter-process lock shared by the watcher and the commands |
 
 Files claude-rotate reads or writes in each config dir:
@@ -451,6 +469,8 @@ Files claude-rotate reads or writes in each config dir:
 | Re-read an unknown bridge owner | 5 min |
 | `claude --resume` restart cooldown per pane | 30 min |
 | Orca CLI call timeout | 20 s |
+| Accounts page reading | every 60 s; after a 429 or network error, `Retry-After` or 120 s doubling up to 15 min |
+| Accounts page refresh | 5 s |
 
 ### Log events
 
@@ -459,12 +479,15 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 | Event | Meaning |
 |---|---|
 | `watch_start` | the watcher started |
+| `accounts_page` | the accounts page is served at this address |
 | `enroll` | an account was stored in the vault |
 | `switch` | a config dir moved to another account (`reason=limit` or `use`) |
 | `limit_hit` | a usage limit was found; `fallback=5h` when it had no reset time |
 | `limit_inflight_ignored` | limit errors within 90 s after a switch were ignored |
 | `all_limited` | no account is available; shows the earliest reset |
-| `account_dead` | an account's login was rejected or its slot has no usable tokens |
+| `account_dead` | an account's login was rejected or its slot has no usable tokens (`by=probe`: the accounts page reader was refused) |
+| `account_recovered` | an account the reader failed reads again and is back in the rotation |
+| `account_unreadable` | the reader got a 429, another HTTP error or a network error; the last values are kept until `retry` |
 | `renewed` / `renew_error` | idle-account renewal succeeded / failed for a non-login reason |
 | `vault_refreshed` | a refreshed live token was stored in its own slot |
 | `guard_restored` | a token of another account was filed under its owner and the right one put back |

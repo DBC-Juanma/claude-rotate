@@ -2,10 +2,13 @@
 """claude-rotate: rotate the Claude Code login across several accounts when one hits its usage limit."""
 import argparse
 import contextlib
+import copy
 import ctypes
 import datetime as dt
 import fcntl
 import glob
+import http.server
+import io
 import json
 import os
 import re
@@ -13,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -72,6 +76,10 @@ RESTART_COOLDOWN = 1800
 EXIT_WAIT = 30
 SHELLS = ("bash", "zsh", "sh", "fish", "dash")
 IDLE_STOPS = ("end_turn", "stop_sequence")
+PROBE_EVERY = 60
+PROBE_STEP = 5
+PROBE_BACKOFF_MAX = 900
+PAGE_PORT = 8790
 
 
 class Proc(NamedTuple):
@@ -188,6 +196,27 @@ def real_usage_reset(access_token: str) -> float:
     return max(dt.datetime.fromisoformat(x["resets_at"]).timestamp() for x in hit)
 
 
+class UsageRefused(urllib.error.HTTPError):
+    """The usage endpoint refused a token whose profile was read: the refusal, carrying that profile."""
+
+    def __init__(self, e: urllib.error.HTTPError, profile: dict):
+        super().__init__(e.filename, e.code, e.msg, e.hdrs, io.BytesIO(e.read()))
+        self.profile = profile
+
+
+def real_read_account(access_token: str) -> tuple:
+    """(profile, usage) of the account owning access_token, from the OAuth profile and usage endpoints. Raises
+    urllib.error.HTTPError when either refuses: UsageRefused, carrying the profile, when only usage does."""
+    headers = {"Authorization": f"Bearer {access_token}", "anthropic-beta": "oauth-2025-04-20"}
+    with urllib.request.urlopen(urllib.request.Request(PROFILE_URL, headers=headers), timeout=15) as r:
+        profile = json.load(r)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(USAGE_URL, headers=headers), timeout=15) as r:
+            return profile, json.load(r)
+    except urllib.error.HTTPError as e:
+        raise UsageRefused(e, profile) from None
+
+
 class Ctx:
     """Runtime context: state locations and injectable side effects."""
 
@@ -195,7 +224,8 @@ class Ctx:
                  list_procs: Callable = real_list_procs,
                  tmux_send: Callable = real_tmux_send, tmux_capture: Callable = real_tmux_capture, out=None,
                  token_email: Callable = real_token_email, claude_login: Callable = real_claude_login,
-                 usage_reset: Callable = real_usage_reset, refresh_oauth: Callable = real_refresh_oauth):
+                 usage_reset: Callable = real_usage_reset, refresh_oauth: Callable = real_refresh_oauth,
+                 read_account: Callable = real_read_account):
         self.root = Path(root)
         self.now = now
         self.sleep = sleep
@@ -206,6 +236,7 @@ class Ctx:
         self.claude_login = claude_login
         self.usage_reset = usage_reset
         self.refresh_oauth = refresh_oauth
+        self.read_account = read_account
         self.out = out or sys.stdout
         self._depth = 0
         self._fh = None
@@ -477,11 +508,13 @@ def renew(ctx: Ctx, email: str) -> str:
         return "ok"
 
 
-def _mark_dead(ctx: Ctx, email: str, reason: str) -> str:
+def _mark_dead(ctx: Ctx, email: str, reason: str, by: Optional[str] = None) -> str:
+    """Mark email failed for reason; by names the source ("probe" for the accounts page reader) when not a login or renewal."""
     st = load_state(ctx)
-    st["dead"][email] = {"since": (st["dead"].get(email) or {}).get("since", ctx.now()), "reason": reason, "checked": ctx.now()}
+    st["dead"][email] = {"since": (st["dead"].get(email) or {}).get("since", ctx.now()), "reason": reason, "checked": ctx.now(),
+                         **({"by": by} if by else {})}
     save_state(ctx, st)
-    ctx.log("account_dead", email=email, reason=reason)
+    ctx.log("account_dead", email=email, reason=reason, by=by)
     return "dead"
 
 
@@ -1330,18 +1363,21 @@ class Rotator:
             ctx.log("guard_restored", config_dir=cd, stray_stored_for=owner, target=expected)
 
     def drop_dead_live(self, cd: str) -> bool:
-        """Mark the live account dead and rotate off it when its login is unusable or a session reported an auth failure."""
+        """Mark the live account dead and rotate off it when its login is unusable or a session reported an auth failure;
+        rotate off it too when it is already marked failed (the accounts page reader saw it refused)."""
         ctx = self.ctx
         with ctx.lock():
             cur = current_email(cd)
             auth = self.auth_hits.pop(cd, [])
             switched = load_state(ctx)["switched_at"].get(cd, 0)
             fresh = [h for h in auth if h.ts is None or h.ts > switched + INFLIGHT_GRACE]
-            if not cur or (usable_oauth(live_oauth(cd)) and not fresh):
+            failed = bool(cur) and is_dead(load_state(ctx), cur)
+            if not cur or (usable_oauth(live_oauth(cd)) and not fresh and not failed):
                 return False
             if cd in load_state(ctx)["guards"] and usable_oauth(live_oauth(cd)):
                 return False
-            _mark_dead(ctx, cur, fresh[0].text[:160] if fresh else "live login has no usable tokens")
+            if not failed:
+                _mark_dead(ctx, cur, fresh[0].text[:160] if fresh else "live login has no usable tokens")
         return self.rotate(cd)
 
     def recover(self, cd: str) -> None:
@@ -1404,6 +1440,292 @@ def status(ctx: Ctx) -> None:
         print(f"  {email}: {lim}; {exp_s}" + ("" if s else "; NOT ENROLLED"), file=ctx.out)
 
 
+def probe_token(ctx: Ctx, email: str) -> Optional[dict]:
+    """The claudeAiOauth the accounts page reads email with: the live one on a watched config dir holding it, else the
+    vault slot's."""
+    for cd in load_config(ctx)["config_dirs"]:
+        if Path(cd).is_dir() and current_email(cd) == email:
+            return live_oauth(cd)
+    return (load_slot(ctx, email) or {}).get("claudeAiOauth")
+
+
+def refusal_text(code: int, body: bytes) -> str:
+    """'HTTP <code>', then the error_code and message of an Anthropic error body when it carries them."""
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        doc = None
+    err = doc.get("error") if isinstance(doc, dict) else None
+    err = err if isinstance(err, dict) else {}
+    code_s = (err.get("details") or {}).get("error_code") if isinstance(err.get("details"), dict) else None
+    head = " ".join(x for x in (f"HTTP {code}", code_s) if x)
+    return (f"{head}: {err['message']}" if isinstance(err.get("message"), str) else head)[:240]
+
+
+def retry_after(e: urllib.error.HTTPError) -> Optional[int]:
+    """The seconds a refusal's Retry-After header asks for, or None when it gives none."""
+    v = e.headers.get("Retry-After") if e.headers else None
+    return int(v) if v and v.strip().isdigit() else None
+
+
+def seat_of(profile) -> Optional[str]:
+    org = profile.get("organization") if isinstance(profile, dict) else None
+    return org.get("seat_tier") if isinstance(org, dict) else None
+
+
+def limits_of(usage) -> Optional[list]:
+    """The limits of a usage reading, resets_at as epoch seconds (None while the window has not started); None when
+    the reading has no limits list."""
+    limits = usage.get("limits") if isinstance(usage, dict) else None
+    if not isinstance(limits, list):
+        return None
+    return [{"kind": x.get("kind"), "group": x.get("group"), "percent": x.get("percent"), "severity": x.get("severity"),
+             "resets_at": dt.datetime.fromisoformat(x["resets_at"]).timestamp() if x.get("resets_at") else None,
+             "is_active": x.get("is_active")} for x in limits if isinstance(x, dict)]
+
+
+class Prober:
+    """Reads every enrolled account's profile and usage about every PROBE_EVERY seconds for the accounts page, and
+    feeds refusals into the rotation. It owns its Ctx: Ctx.lock is not safe to share across threads.
+
+    readings[email] holds the last values read (seat, limits, read_at), the last error and when it happened, and when
+    the account is read next. A value never read stays None.
+    """
+
+    def __init__(self, ctx: Ctx):
+        self.ctx = ctx
+        self.readings: dict = {}
+        self.guard = threading.Lock()
+
+    def snapshot(self) -> dict:
+        with self.guard:
+            return copy.deepcopy(self.readings)
+
+    def note(self, email: str, **kv) -> None:
+        with self.guard:
+            self.readings.setdefault(email, {"seat": None, "limits": None, "read_at": None, "error": None,
+                                             "error_at": None, "backoff": PROBE_EVERY, "next": 0}).update(kv)
+
+    def round(self) -> None:
+        """Read every enrolled account whose next reading is due."""
+        ctx = self.ctx
+        for email in dict.fromkeys(load_config(ctx)["order"] + [s["email"] for s in list_slots(ctx)]):
+            if ctx.now() >= self.readings.get(email, {}).get("next", 0):
+                self.read(email)
+
+    def run(self) -> None:
+        while True:
+            self.round()
+            self.ctx.sleep(PROBE_STEP)
+
+    def same_token(self, email: str, token: str) -> bool:
+        return (probe_token(self.ctx, email) or {}).get("accessToken") == token
+
+    def read(self, email: str) -> None:
+        """Read one account. Never refreshes a token: an expired one is not sent. A 401/403 marks the account failed;
+        a reading that works puts back an account this reader failed. Anything else keeps the last values and backs off."""
+        ctx = self.ctx
+        with ctx.lock():
+            oauth = probe_token(ctx, email) or {}
+        now, token, exp = ctx.now(), oauth.get("accessToken"), oauth.get("expiresAt")
+        if not token or (exp is not None and exp <= now * 1000):
+            self.note(email, error="token expired" if token else "no token", error_at=now, next=now + PROBE_EVERY)
+            return
+        try:
+            profile, usage = ctx.read_account(token)
+            seat, limits = seat_of(profile), limits_of(usage)
+        except urllib.error.HTTPError as e:
+            self.refused(email, token, e, now)
+            return
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            self.back_off(email, f"{type(e).__name__} {e}"[:240], None, now)
+            return
+        self.note(email, seat=seat, limits=limits, read_at=now, error=None, error_at=None, backoff=PROBE_EVERY,
+                  next=now + PROBE_EVERY)
+        with ctx.lock():
+            st = load_state(ctx)
+            if (st["dead"].get(email) or {}).get("by") == "probe" and self.same_token(email, token):
+                st["dead"].pop(email)
+                save_state(ctx, st)
+                ctx.log("account_recovered", email=email)
+
+    def refused(self, email: str, token: str, e: urllib.error.HTTPError, now: float) -> None:
+        text = refusal_text(e.code, e.read())
+        if isinstance(e, UsageRefused) and seat_of(e.profile):
+            self.note(email, seat=seat_of(e.profile))
+        if e.code not in REFUSED_STATUSES:
+            self.back_off(email, text, retry_after(e), now)
+            return
+        self.note(email, error=text, error_at=now, backoff=PROBE_EVERY, next=now + PROBE_EVERY)
+        with self.ctx.lock():
+            if not is_dead(load_state(self.ctx), email) and self.same_token(email, token):
+                _mark_dead(self.ctx, email, text, by="probe")
+
+    def back_off(self, email: str, text: str, wait: Optional[int], now: float) -> None:
+        with self.guard:
+            backoff = min(self.readings.get(email, {}).get("backoff", PROBE_EVERY) * 2, PROBE_BACKOFF_MAX)
+        self.note(email, error=text, error_at=now, backoff=backoff, next=now + (wait or backoff))
+        self.ctx.log("account_unreadable", email=email, reason=text, retry=fmt_ts(now + (wait or backoff)))
+
+
+def cached_title(cd: str, info: dict, cache: dict) -> Optional[str]:
+    """session_title, read again only when the session's name or its transcript's size changed."""
+    path = transcript_path(cd, info.get("sessionId"))
+    key = (info.get("nameSource"), info.get("name"), path, os.path.getsize(path) if path else None)
+    hit = cache.get((cd, info.get("sessionId")))
+    if hit is None or hit[0] != key:
+        hit = cache[(cd, info.get("sessionId"))] = (key, session_title(cd, info))
+    return hit[1]
+
+
+def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> dict:
+    """What the accounts page shows, built from named fields only (never a token): every enrolled account with its
+    state, seat, limits, token expiry and last reading, and every watched config dir with its account and sessions.
+    Times are epoch seconds. Takes no lock."""
+    cfg, st, now = load_config(ctx), load_state(ctx), ctx.now()
+    titles = {} if titles is None else titles
+    dirs = [cd for cd in cfg["config_dirs"] if Path(cd).is_dir()]
+    on = {cd: current_email(cd) for cd in dirs}
+    slots = {s["email"]: s for s in list_slots(ctx)}
+    accounts = []
+    for email in dict.fromkeys(cfg["order"] + list(slots)):
+        r, dead, active = readings.get(email, {}), st["dead"].get(email), [cd for cd in dirs if on[cd] == email]
+        limited = is_limited(st, email, now)
+        oauth = live_oauth(active[0]) if active else (slots.get(email) or {}).get("claudeAiOauth")
+        exp = (oauth or {}).get("expiresAt")
+        accounts.append({
+            "email": email, "enrolled": email in slots, "active_on": active,
+            "state": "failed" if dead else "active" if active else "limited" if limited else "available",
+            "limited_until": st["limited"][email] if limited else None,
+            "failed": {"since": dead["since"], "reason": dead["reason"],
+                       "retry": r.get("next") if dead.get("by") == "probe" else last_try(st, email) + RENEW_EVERY} if dead else None,
+            "seat": r.get("seat"), "limits": r.get("limits"), "token_expires": exp / 1000 if exp else None,
+            "read_at": r.get("read_at"), "error": r.get("error"), "error_at": r.get("error_at")})
+    procs = ctx.list_procs()
+    view_dirs = []
+    for cd in dirs:
+        sessions = []
+        for p in procs:
+            if os.path.normpath(p.config_dir) == os.path.normpath(cd):
+                info = session_info(cd, p.pid)
+                sessions.append({"pid": p.pid, "pane": p.pane, "title": cached_title(cd, info, titles), "status": info.get("status")})
+        view_dirs.append({"dir": cd, "email": on[cd], "sessions": sessions})
+    return {"now": now, "accounts": accounts, "dirs": view_dirs}
+
+
+ACCOUNTS_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude accounts</title><link rel="icon" href="data:,">
+<style>
+:root{--bg:#fafaf9;--fg:#1c1917;--mute:#78716c;--line:#e7e5e4;--bar:#e7e5e4;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--act:#2563eb}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1917;--fg:#f5f5f4;--mute:#a8a29e;--line:#44403c;--bar:#44403c}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}
+h1{font-size:18px;margin:0 0 4px}#status{color:var(--mute);margin-bottom:12px}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:900px}
+th,td{text-align:left;vertical-align:top;padding:6px 8px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--mute);font-size:12px}.mute{color:var(--mute);font-size:12px}
+.bar{height:5px;background:var(--bar);border-radius:3px;margin:2px 0;width:110px}.bar i{display:block;height:100%;border-radius:3px}
+.st-active{color:var(--act);font-weight:600}.st-failed{color:var(--bad);font-weight:600}.st-limited{color:var(--warn)}.st-available{color:var(--ok)}
+.err{color:var(--bad);font-size:12px}tr.sess td{border-bottom:none;padding-top:0}.sess ul{margin:0;padding-left:18px}
+</style></head><body>
+<h1>Claude accounts</h1><div id="status">loading</div>
+<div class="wrap"><table><thead><tr><th>Account</th><th>State</th><th>Seat</th><th>5 hours</th><th>Weekly</th>
+<th>Weekly scoped</th><th>Token expires</th><th>Read</th><th>Last read error</th></tr></thead><tbody id="rows"></tbody></table></div>
+<script>
+const when = t => t == null ? "unknown" : new Date(t * 1000).toLocaleString();
+function ago(s) { s = Math.max(0, Math.round(s)); return s < 90 ? s + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+function limitCell(a, kind, now) {
+  const td = el("td");
+  if (a.limits == null) { td.append(el("div", "unknown", "mute")); return td; }
+  const hits = a.limits.filter(l => l.kind === kind);
+  if (!hits.length) td.append(el("div", "none", "mute"));
+  for (const l of hits) {
+    const p = l.percent == null ? null : Number(l.percent);
+    td.append(el("div", (l.group ? l.group + " " : "") + (p == null ? "unknown" : p + "%")));
+    const bar = el("div", null, "bar"), fill = el("i");
+    fill.style.width = Math.min(100, p || 0) + "%";
+    fill.style.background = p >= 100 ? "var(--bad)" : p >= 80 ? "var(--warn)" : "var(--ok)";
+    bar.append(fill); td.append(bar);
+    td.append(el("div", l.resets_at == null ? "not started" : "resets " + when(l.resets_at), "mute"));
+  }
+  return td;
+}
+function stateCell(a) {
+  const td = el("td");
+  if (a.failed) {
+    td.append(el("div", "FAILED since " + when(a.failed.since), "st-failed"));
+    td.append(el("div", a.failed.reason, "err"));
+    td.append(el("div", "tried again " + when(a.failed.retry), "mute"));
+  }
+  if (a.active_on.length) td.append(el("div", "active on " + a.active_on.join(", "), "st-active"));
+  if (a.limited_until) td.append(el("div", "limited until " + when(a.limited_until), "st-limited"));
+  if (!a.failed && !a.active_on.length && !a.limited_until) td.append(el("div", "available", "st-available"));
+  if (!a.enrolled) td.append(el("div", "not enrolled", "err"));
+  return td;
+}
+function render(v) {
+  const rows = document.getElementById("rows"); rows.replaceChildren();
+  for (const a of v.accounts) {
+    const tr = el("tr");
+    tr.append(el("td", a.email), stateCell(a), el("td", a.seat == null ? "unknown" : a.seat),
+      limitCell(a, "session", v.now), limitCell(a, "weekly_all", v.now), limitCell(a, "weekly_scoped", v.now),
+      el("td", when(a.token_expires)), el("td", a.read_at == null ? "never read" : ago(v.now - a.read_at)));
+    const err = el("td");
+    if (a.error) { err.append(el("div", a.error, "err")); err.append(el("div", ago(v.now - a.error_at), "mute")); }
+    tr.append(err); rows.append(tr);
+    for (const d of v.dirs.filter(d => d.email === a.email)) {
+      const s = el("tr", null, "sess"), td = el("td"); td.colSpan = 9;
+      td.append(el("div", d.dir + ": " + (d.sessions.length ? d.sessions.length + " session(s)" : "no sessions"), "mute"));
+      const ul = el("ul");
+      for (const x of d.sessions) ul.append(el("li", ["pid " + x.pid, x.pane || "no pane", x.title || "untitled", x.status || "status unknown"].join(" · ")));
+      td.append(ul); s.append(td); rows.append(s);
+    }
+  }
+  document.getElementById("status").textContent = "updated " + new Date(v.now * 1000).toLocaleTimeString() + " · refreshes every 5 s";
+}
+async function load() {
+  try { const r = await fetch("/api/accounts", {cache: "no-store"}); if (!r.ok) throw new Error("HTTP " + r.status); render(await r.json()); }
+  catch (e) { document.getElementById("status").textContent = "the watcher did not answer: " + e.message; }
+}
+load(); setInterval(load, 5000);
+</script></body></html>
+"""
+
+
+def serve_accounts(ctx: Ctx, prober: Prober, port: int) -> http.server.ThreadingHTTPServer:
+    """An HTTP server on 127.0.0.1:port (not started) serving the accounts page at / and its data at /api/accounts.
+    ctx is only read: request threads never take its lock."""
+    titles: dict = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/":
+                body, kind = ACCOUNTS_PAGE.encode(), "text/html; charset=utf-8"
+            elif self.path == "/api/accounts":
+                body, kind = json.dumps(accounts_view(ctx, prober.snapshot(), titles)).encode(), "application/json"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def exit_on_thread_error(args) -> None:
+    """A background thread that dies takes the watcher down with it, so systemd restarts the whole of it."""
+    sys.__excepthook__(args.exc_type, args.exc_value, args.exc_traceback)
+    os._exit(1)
+
+
 def default_dir() -> str:
     return os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or DEFAULT_CONFIG_DIR)
 
@@ -1428,6 +1750,7 @@ def main(argv=None) -> None:
     p.add_argument("--config-dir", default=None)
     p = sub.add_parser("watch")
     p.add_argument("--interval", type=float, default=15)
+    p.add_argument("--port", type=int, default=PAGE_PORT)
     a = ap.parse_args(argv)
     ctx = Ctx()
     if a.cmd == "login":
@@ -1442,7 +1765,14 @@ def main(argv=None) -> None:
         switch(ctx, os.path.normpath(a.config_dir or default_dir()), a.email)
     elif a.cmd == "watch":
         name_process("claude-rotate")
-        Rotator(ctx).run(a.interval)
+        threading.excepthook = exit_on_thread_error
+        prober = Prober(Ctx(root=ctx.root))
+        server = serve_accounts(Ctx(root=ctx.root), prober, a.port)
+        threading.Thread(target=prober.run, name="prober", daemon=True).start()
+        threading.Thread(target=server.serve_forever, name="accounts-page", daemon=True).start()
+        rotator = Rotator(ctx)
+        ctx.log("accounts_page", url=f"http://127.0.0.1:{server.server_address[1]}")
+        rotator.run(a.interval)
 
 
 if __name__ == "__main__":

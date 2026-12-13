@@ -1,5 +1,6 @@
 [Unit]
-Description=Rotate Claude Code logins across accounts on usage limits
+Description=Rotate Claude Code logins across accounts on usage limits (:8790)
+Documentation=http://127.0.0.1:8790
 
 [Service]
 Type=simple
