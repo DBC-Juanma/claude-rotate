@@ -243,6 +243,22 @@ def test_a_429_waits_exactly_its_retry_after_keeps_the_last_numbers_and_shows_no
     assert api.sent("usage", "acc-a") == [10, 1810, 1810 + 1639]
 
 
+def test_a_429_with_retry_after_0_backs_off_instead_of_asking_again_at_once(world):
+    ctx, _, prober, api = reading_world(world)
+    idle(ctx)
+    cold_start(ctx, prober)
+    api.answers["acc-a"]["usage"] = http_error(429, {"error": {"type": "rate_limit_error"}}, {"Retry-After": "0"})
+
+    rounds(ctx, prober, 1810)
+    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 1810 + cr.BACKOFF_MIN
+
+    rounds(ctx, prober, 1820, 1810 + cr.BACKOFF_MIN - 1)
+    assert api.sent("usage", "acc-a") == [10, 1810]
+
+    rounds(ctx, prober, 1810 + cr.BACKOFF_MIN)
+    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 1810 + 3 * cr.BACKOFF_MIN
+
+
 def test_readings_survive_a_restart_and_a_cold_start_sends_at_most_one_request_per_10_seconds(world):
     ctx, _, prober, api = reading_world(world)
 

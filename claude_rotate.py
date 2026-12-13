@@ -1673,7 +1673,7 @@ class Prober:
 
     def back_off(self, email: str, text: str, wait: Optional[int], now: float, asked: dict) -> None:
         backoff = self.reading(email)["backoff"]
-        if wait is None:
+        if not wait:
             backoff = BACKOFF_MIN if backoff is None else min(backoff * 2, BACKOFF_MAX)
             wait = backoff
         self.note(email, error=text, error_at=now, retry=now + wait, backoff=backoff, **asked)
