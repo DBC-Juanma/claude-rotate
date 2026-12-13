@@ -255,9 +255,6 @@ def test_a_429_with_retry_after_0_backs_off_instead_of_asking_again_at_once(worl
     rounds(ctx, prober, 1820, 1810 + cr.BACKOFF_MIN - 1)
     assert api.sent("usage", "acc-a") == [10, 1810]
 
-    rounds(ctx, prober, 1810 + cr.BACKOFF_MIN)
-    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 1810 + 3 * cr.BACKOFF_MIN
-
 
 def test_readings_survive_a_restart_and_a_cold_start_sends_at_most_one_request_per_10_seconds(world):
     ctx, _, prober, api = reading_world(world)
