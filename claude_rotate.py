@@ -1742,63 +1742,72 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
 
 ACCOUNTS_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
 <title>Claude accounts</title><link rel="icon" href="data:,">
 <style>
-:root{--bg:#f6f4ef;--fg:#1c1b19;--mute:#6b675f;--line:#dcd8cf;--track:#e7e3da;--fill:#1c1b19;--accent:#2b4bd6;--amber:#b26b00;--red:#b42318;
+:root{--bg:#1e1e2e;--card:#181825;--fg:#cdd6f4;--mute:#7f849c;--line:#313244;--track:#313244;
+--green:#a6e3a1;--yellow:#f9e2af;--red:#f38ba8;--peach:#fab387;--blue:#89b4fa;--mauve:#cba6f7;--teal:#94e2d5;
 --mono:ui-monospace,SFMono-Regular,Menlo,monospace}
-@media (prefers-color-scheme: dark){:root{--bg:#141413;--fg:#ecebe6;--mute:#8d8a83;--line:#2c2b28;--track:#262522;--fill:#ecebe6;--accent:#7d93ff;--amber:#e0a03a;--red:#f06a5c}}
 *{box-sizing:border-box}
 html{background:var(--bg)}
 body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif;-webkit-font-smoothing:antialiased}
 .page{box-sizing:content-box;max-width:1240px;margin:0 auto;padding:28px 32px 48px}
 .m{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);font-weight:400}
-header{margin-bottom:28px}
+header{margin-bottom:24px}
 .top{display:flex;justify-content:space-between;align-items:baseline;gap:16px}
-h1{margin:0;font-size:20px;font-weight:600;line-height:1.3}
+h1{margin:0;font-size:20px;font-weight:700;line-height:1.3;color:var(--mauve)}
 #updated{font-size:11px;color:var(--mute);white-space:nowrap}
 #updated.err{color:var(--red);white-space:normal;text-align:right}
 #summary{margin:4px 0 0;color:var(--mute)}
-#summary .who{color:var(--accent);font-weight:600}
-.thead,.row{display:grid;grid-template-columns:220px repeat(3,150px) minmax(0,1fr) 70px;column-gap:20px}
-.thead{padding-bottom:8px;border-bottom:1px solid var(--line)}
-.row{padding:14px 0;border-bottom:1px solid var(--line)}
+#summary .who{color:var(--green);font-weight:700}
+#summary .m{color:var(--peach)}
+.thead,.row{display:grid;grid-template-columns:220px repeat(3,150px) minmax(0,1fr) 100px;column-gap:20px}
+.thead{padding:0 16px 8px}
+.row{padding:14px 16px;margin-bottom:8px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--line);border-radius:8px}
+.row.s-active{border-left-color:var(--green);background:linear-gradient(90deg,rgba(166,227,161,.08),var(--card) 40%)}
+.row.s-available{border-left-color:var(--blue)}
+.row.s-limited{border-left-color:var(--peach)}
+.row.s-failed{border-left-color:var(--red);background:linear-gradient(90deg,rgba(243,139,168,.08),var(--card) 40%)}
 .r{text-align:right}
 .acc{min-width:0}
-.name{font-size:15px;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.name{font-size:15px;font-weight:700;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--blue)}
 .name span{font-weight:400;color:var(--mute)}
-.state{margin-top:3px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
-.state.active{color:var(--accent)}
-.state.limited{color:var(--amber)}
+.state{margin-top:3px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--blue)}
+.state::before{content:"○ "}
+.state.active{color:var(--green)}
+.state.active::before{content:"● "}
+.state.limited{color:var(--peach)}
 .state.failed{color:var(--red)}
-.seat{font-size:11px;color:var(--mute)}
+.state.failed::before{content:"✕ "}
+.seat{font-size:11px;color:var(--mauve)}
 .seat.none{color:var(--red)}
 .use .lbl{display:none}
-.pct{font-size:13px;line-height:1.3}
-.pct.hot{color:var(--red)}
-.pct.nil{color:var(--mute)}
-.bar{height:3px;margin:5px 0 4px;background:var(--track)}
-.bar i{display:block;height:100%;width:0;background:var(--fill);transition:width .3s}
-.bar i.hot{background:var(--red)}
+.pct{font-size:16px;font-weight:700;line-height:1.3}
+.pct.ok{color:var(--green)}.pct.warm{color:var(--yellow)}.pct.hot{color:var(--red)}
+.pct.nil{color:var(--mute);font-weight:400}
+.bar{height:10px;margin:5px 0 4px;background:var(--track);border-radius:2px;
+-webkit-mask:repeating-linear-gradient(90deg,#000 0 calc(10% - 2px),transparent calc(10% - 2px) 10%);mask:repeating-linear-gradient(90deg,#000 0 calc(10% - 2px),transparent calc(10% - 2px) 10%)}
+.bar i{display:block;height:100%;width:0;background:var(--green);transition:width .3s}
+.bar i.warm{background:var(--yellow)}.bar i.hot{background:var(--red)}
 .rs{font-size:11px;color:var(--mute)}
-.rs .cd{display:block}
+.rs .cd{display:block;color:var(--teal)}
 .tl{min-width:0}
 .days{position:relative;height:15px;font-size:11px;color:var(--mute);line-height:15px}
 .days span{position:absolute;top:0;transform:translateX(-50%)}
-.track{position:relative;height:14px;border-bottom:1px solid var(--line)}
-.track.serving{border-bottom-color:var(--accent)}
-.track.dead{border-bottom:1px dashed var(--red)}
-.dt{position:absolute;bottom:-5px;width:1px;height:4px;background:var(--line)}
-.tk{position:absolute;bottom:0;width:1px;height:6px;background:var(--fill)}
-.tk.w{width:2px;height:12px}
-.band{position:absolute;left:0;bottom:0;height:6px;background:var(--amber)}
-.free{position:absolute;bottom:0;font-size:11px;line-height:1;color:var(--amber);white-space:nowrap}
-.anno{position:relative;margin-top:7px;font-size:11px;line-height:1.35}
+.track{position:relative;height:14px;border-bottom:2px solid var(--line)}
+.track.serving{border-bottom-color:var(--green)}
+.track.dead{border-bottom:2px dashed var(--red)}
+.dt{position:absolute;bottom:-6px;width:1px;height:4px;background:var(--mute)}
+.tk{position:absolute;bottom:0;width:2px;height:7px;background:var(--blue)}
+.tk.w{width:3px;height:13px;background:var(--mauve)}
+.band{position:absolute;left:0;bottom:0;height:7px;background:var(--peach);border-radius:2px}
+.free{position:absolute;bottom:0;font-size:11px;line-height:1;color:var(--peach);font-weight:700;white-space:nowrap}
+.anno{position:relative;margin-top:7px;font-size:11px;line-height:1.35;color:var(--red)}
 .anno:empty{display:none}
 .anno .free{position:static;display:block;text-align:right}
 .read{font-size:11px;color:var(--mute);padding-top:2px}
-.read.stale{color:var(--amber)}
+.read.stale{color:var(--yellow)}
 @media (max-width:720px){
 .page{padding:20px 16px 40px}
 .thead{display:none}
@@ -1896,9 +1905,10 @@ function fillAccount(c, a) {
 function fillUse(u, l) {
   const p = l && l.percent != null ? Math.max(0, Number(l.percent)) : null;
   u.bar.hidden = p == null;
-  u.pct.className = "pct m" + (p == null ? " nil" : p >= 90 ? " hot" : "");
+  const heat = p == null ? "nil" : p >= 80 ? "hot" : p >= 50 ? "warm" : "ok";
+  u.pct.className = "pct m " + heat;
   u.pct.textContent = p == null ? "—" : Math.round(p) + "%";
-  u.fill.className = p != null && p >= 90 ? "hot" : "";
+  u.fill.className = heat;
   u.fill.style.width = Math.min(100, p || 0) + "%";
   u.rs.replaceChildren();
   if (p == null) return;
@@ -1969,6 +1979,7 @@ function render(v) {
   const sorted = [...v.accounts].sort(byRank), box = $("rows"), seen = new Set();
   for (const a of sorted) {
     const c = row(a.email); seen.add(a.email);
+    c.root.className = "row s-" + a.state;
     box.append(c.root);
     fillAccount(c, a);
     for (const [kind] of KINDS) fillUse(c.use[kind], limit(a, kind));
