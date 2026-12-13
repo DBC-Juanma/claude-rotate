@@ -20,54 +20,105 @@ USAGE = {"five_hour": {"utilization": 42.0, "resets_at": RESET_5H},
                      "is_active": False}]}
 SEAT = {"account": {"email": "a@x.com"}, "organization": {"seat_tier": "team_tier_1"}}
 NO_SEAT = {"account": {"email": "b@x.com"}, "organization": {"seat_tier": "unassigned"}}
+SEAT_B = {"account": {"email": "b@x.com"}, "organization": {"seat_tier": "team_tier_1"}}
 ORG_403 = {"type": "error", "error": {"type": "permission_error", "message": "OAuth authentication is currently not allowed for this organization.",
                                       "details": {"error_code": "oauth_not_allowed_for_organization"}}}
+ORG_403_TEXT = "HTTP 403 oauth_not_allowed_for_organization: OAuth authentication is currently not allowed for this organization."
 
 
-def http_error(code, body=None, headers=None, profile=None):
+def iso(ts):
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat()
+
+
+def usage(*limits):
+    """A usage answer with the given (kind, percent, resets_at epoch or None) limits."""
+    return {"limits": [{"kind": k, "group": None, "percent": p, "severity": "normal", "resets_at": iso(r) if r else None,
+                        "is_active": False} for k, p, r in limits]}
+
+
+def http_error(code, body=None, headers=None):
     hdrs = email.message.Message()
     for k, v in (headers or {}).items():
         hdrs[k] = v
-    e = urllib.error.HTTPError(cr.USAGE_URL, code, "refused", hdrs, io.BytesIO(json.dumps(body or {}).encode()))
-    return e if profile is None else cr.UsageRefused(e, profile)
+    return urllib.error.HTTPError(cr.USAGE_URL, code, "refused", hdrs, io.BytesIO(json.dumps(body or {}).encode()))
 
 
 class Api:
-    """Fake OAuth endpoints: answers[token] is (profile, usage) or an exception to raise; calls lists tokens sent."""
+    """Fake OAuth endpoints: answers[token] = {"profile": ..., "usage": ...}, each a reply or an exception to raise;
+    calls lists (endpoint, token, time) of every request sent."""
 
-    def __init__(self, **answers):
+    def __init__(self, ctx, answers):
+        self.ctx = ctx
         self.answers = answers
         self.calls = []
 
-    def __call__(self, token):
-        self.calls.append(token)
-        got = self.answers[token]
+    def answer(self, endpoint, token):
+        self.calls.append((endpoint, token, self.ctx.now()))
+        got = self.answers[token][endpoint]
         if isinstance(got, Exception):
             raise got
         return got
 
+    def profile(self, token):
+        return self.answer("profile", token)
 
-def reading_world(world, **answers):
+    def usage(self, token):
+        return self.answer("usage", token)
+
+    def sent(self, endpoint, token):
+        """The times endpoint was asked for token, relative to NOW."""
+        return [t - NOW for e, tok, t in self.calls if (e, tok) == (endpoint, token)]
+
+
+def reading_world(world, a=(SEAT, USAGE), b=(NO_SEAT, USAGE)):
     ctx, cd, _ = world
-    ctx.read_account = Api(**answers)
-    return ctx, cd, cr.Prober(ctx)
+    api = Api(ctx, {"acc-a": {"profile": a[0], "usage": a[1]}, "acc-b": {"profile": b[0], "usage": b[1]}})
+    ctx.read_profile, ctx.read_usage = api.profile, api.usage
+    return ctx, cd, cr.Prober(ctx), api
 
 
-def later(ctx, seconds):
+def idle(ctx):
+    """No config dir is watched, so both accounts are idle and read with their vault tokens."""
+    cr.save_config(ctx, {"config_dirs": [], "order": ["a@x.com", "b@x.com"]})
+
+
+def at(ctx, seconds):
     ctx.now = lambda: NOW + seconds
 
 
-def epoch(iso):
-    return dt.datetime.fromisoformat(iso).timestamp()
+def rounds(ctx, prober, *times):
+    """One reader round at each of the given times (seconds after NOW)."""
+    for t in times:
+        at(ctx, t)
+        prober.round()
+
+
+def cold_start(ctx, prober):
+    """The four requests of a cold start (a profile, a usage, b profile, b usage), one per stagger step."""
+    rounds(ctx, prober, *(i * cr.STAGGER for i in range(4)))
+
+
+def statusline_cache(cd, fetched, five, week, fable):
+    win = lambda w: {"pct": w[0], "reset": w[1]}  # noqa: E731
+    (cd / ".usage-cache.json").write_text(json.dumps({"fetched": fetched, "five": win(five), "week": win(week),
+                                                       "fable": win(fable)}))
+
+
+def view_of(ctx, prober, email):
+    return next(a for a in cr.accounts_view(ctx, prober.snapshot())["accounts"] if a["email"] == email)
+
+
+def epoch(iso_s):
+    return dt.datetime.fromisoformat(iso_s).timestamp()
 
 
 def test_the_view_shows_limits_seat_failures_and_the_active_dir_sessions_without_any_token(world):
     _, cd, _ = world
     session(cd, 1, "s1")
     write_turns(cd, "s1", {"type": "ai-title", "aiTitle": "Fix the login bug"})
-    ctx, cd, prober = reading_world(world, **{"acc-a": (SEAT, USAGE), "acc-b": http_error(403, ORG_403, profile=NO_SEAT)})
+    ctx, cd, prober, _ = reading_world(world, b=(NO_SEAT, http_error(403, ORG_403)))
 
-    prober.round()
+    cold_start(ctx, prober)
     view = cr.accounts_view(ctx, prober.snapshot())
 
     a, b = view["accounts"]
@@ -76,11 +127,10 @@ def test_the_view_shows_limits_seat_failures_and_the_active_dir_sessions_without
         {"kind": "session", "group": None, "percent": 42, "severity": "normal", "resets_at": epoch(RESET_5H), "is_active": True},
         {"kind": "weekly_all", "group": None, "percent": 10, "severity": "normal", "resets_at": epoch(RESET_WEEK), "is_active": False},
         {"kind": "weekly_scoped", "group": "opus", "percent": 3, "severity": "normal", "resets_at": None, "is_active": False}]
-    assert (a["read_at"], a["error"], a["token_expires"]) == (NOW, None, NOW + 3600)
-    assert (b["email"], b["state"], b["active_on"], b["seat"], b["limits"], b["read_at"]) == (
-        "b@x.com", "failed", [], "unassigned", None, None)
-    assert b["failed"] == {"since": NOW, "reason": "HTTP 403 oauth_not_allowed_for_organization: OAuth authentication is "
-                                                   "currently not allowed for this organization.", "retry": NOW + cr.PROBE_EVERY}
+    assert (a["read_at"], a["read_note"], a["token_expires"]) == (NOW + 10, None, NOW + 3600)
+    assert (b["email"], b["state"], b["active_on"], b["seat"], b["limits"], b["read_at"], b["read_note"]) == (
+        "b@x.com", "failed", [], "unassigned", None, None, None)
+    assert b["failed"] == {"since": NOW + 30, "reason": ORG_403_TEXT, "retry": NOW + 30 + cr.IDLE_EVERY}
     assert view["dirs"] == [{"dir": str(cd), "email": "a@x.com", "sessions": [
         {"pid": 1, "pane": "%1", "title": "Fix the login bug", "status": "idle"},
         {"pid": 2, "pane": "%2", "title": None, "status": None}]}]
@@ -88,84 +138,169 @@ def test_the_view_shows_limits_seat_failures_and_the_active_dir_sessions_without
     assert "acc-" not in text and "ref-" not in text and "claudeAiOauth" not in text
 
 
-def test_an_idle_account_its_organization_refuses_fails_and_comes_back_once_it_reads(world):
-    ctx, _, prober = reading_world(world, **{"acc-a": (SEAT, USAGE), "acc-b": http_error(403, ORG_403, profile=NO_SEAT)})
+def test_an_idle_account_its_organization_refuses_fails_and_comes_back_once_its_seat_is_assigned(world):
+    ctx, _, prober, api = reading_world(world, b=(NO_SEAT, http_error(403, ORG_403)))
 
-    prober.round()
+    cold_start(ctx, prober)
 
     dead = cr.load_state(ctx)["dead"]["b@x.com"]
-    assert (dead["by"], dead["reason"]) == ("probe", "HTTP 403 oauth_not_allowed_for_organization: OAuth authentication "
-                                                     "is currently not allowed for this organization.")
+    assert (dead["by"], dead["reason"]) == ("probe", ORG_403_TEXT)
     assert cr.next_available(ctx, "a@x.com") is None
 
-    ctx.read_account.answers["acc-b"] = (NO_SEAT, USAGE)
-    later(ctx, cr.PROBE_EVERY)
-    prober.round()
+    api.answers["acc-b"] = {"profile": SEAT_B, "usage": USAGE}
+    retry = 30 + cr.IDLE_EVERY
+    rounds(ctx, prober, retry, retry + 10, retry + 20)
 
+    assert api.sent("profile", "acc-b") == [20, retry + 10]
+    assert api.sent("usage", "acc-b") == [30, retry + 20]
     assert "b@x.com" not in cr.load_state(ctx)["dead"]
     assert cr.next_available(ctx, "a@x.com") == "b@x.com"
     assert "account_recovered email=b@x.com" in ctx.out.getvalue()
 
 
 def test_a_reading_that_works_does_not_clear_an_expired_refresh_token(world):
-    ctx, _, prober = reading_world(world, **{"acc-a": (SEAT, USAGE), "acc-b": (NO_SEAT, USAGE)})
+    ctx, _, prober, _ = reading_world(world, b=(SEAT_B, USAGE))
     cr._mark_dead(ctx, "b@x.com", '{"error": "invalid_grant", "error_description": "Invalid refresh token"}')
 
-    prober.round()
+    cold_start(ctx, prober)
 
     assert "invalid_grant" in cr.load_state(ctx)["dead"]["b@x.com"]["reason"]
     assert cr.next_available(ctx, "a@x.com") is None
 
 
 def test_a_refusal_on_the_live_account_moves_its_config_dir_on_the_next_tick(world):
-    ctx, cd, prober = reading_world(world, **{"acc-a": http_error(403, ORG_403, profile=SEAT), "acc-b": (NO_SEAT, USAGE)})
+    ctx, cd, prober, api = reading_world(world, a=(SEAT, http_error(403, ORG_403)))
     r = cr.Rotator(ctx)
     r.tick()
 
-    prober.round()
+    rounds(ctx, prober, 0, 10)
     r.tick()
 
     assert cr.current_email(str(cd)) == "b@x.com"
     assert cr.load_state(ctx)["dead"]["a@x.com"]["by"] == "probe"
-    assert ctx.read_account.calls == ["acc-a", "acc-b"]
+    assert [(e, tok) for e, tok, _ in api.calls] == [("profile", "acc-a"), ("usage", "acc-a")]
 
 
-def test_a_rate_limited_reading_keeps_the_last_values_and_backs_off(world):
-    ctx, _, prober = reading_world(world, **{"acc-a": (SEAT, USAGE), "acc-b": (NO_SEAT, USAGE)})
-    prober.round()
-    ctx.read_account.answers["acc-a"] = http_error(429, {"error": {"type": "rate_limit_error"}}, {"Retry-After": "300"})
+def test_an_idle_account_is_read_again_only_after_its_reset_passes_or_after_30_minutes(world):
+    ctx, _, prober, api = reading_world(world, b=(NO_SEAT, usage(("session", 80, NOW + 1200), ("weekly_all", 30, NOW + 86400))))
+    idle(ctx)
 
-    later(ctx, cr.PROBE_EVERY)
-    prober.round()
-    later(ctx, cr.PROBE_EVERY + 299)
-    prober.round()
+    rounds(ctx, prober, 0, 10, 20, 30, 1259, 1260, 1809, 1810, 3059, 3060)
 
-    a = cr.accounts_view(ctx, prober.snapshot())["accounts"][0]
-    assert (a["seat"], a["read_at"], a["limits"][0]["percent"]) == ("team_tier_1", NOW, 42)
-    assert (a["error"], a["error_at"]) == ("HTTP 429", NOW + cr.PROBE_EVERY)
-    assert ctx.read_account.calls.count("acc-a") == 2
+    assert api.sent("usage", "acc-b") == [30, 1260, 3060]
+    assert api.sent("usage", "acc-a") == [10, 1810]
+    assert api.sent("profile", "acc-a") == [0]
+    assert api.sent("profile", "acc-b") == [20]
+
+
+def test_the_live_account_takes_a_fresh_statusline_cache_instead_of_a_request_and_ignores_one_older_than_the_switch(world):
+    ctx, cd, prober, api = reading_world(world)
+    statusline_cache(cd, NOW - 60, (77, NOW + 3000), (20, NOW + 86400), (5, NOW + 90000))
+
+    rounds(ctx, prober, 0, 10, 20, 30)
+
+    assert api.sent("usage", "acc-a") == []
+    a = view_of(ctx, prober, "a@x.com")
+    assert [(lim["kind"], lim["percent"], lim["resets_at"]) for lim in a["limits"]] == [
+        ("session", 77, NOW + 3000), ("weekly_all", 20, NOW + 86400), ("weekly_scoped", 5, NOW + 90000)]
+    assert (a["read_at"], a["read_note"]) == (NOW - 60, None)
+
+    st = cr.load_state(ctx)
+    st["switched_at"][str(cd)] = NOW + 50
+    cr.save_state(ctx, st)
+    statusline_cache(cd, NOW + 40, (99, NOW + 3000), (99, NOW + 86400), (99, NOW + 90000))
+    rounds(ctx, prober, 60, 349)
+
+    assert view_of(ctx, prober, "a@x.com")["limits"][0]["percent"] == 77
+    assert api.sent("usage", "acc-a") == []
+
+    rounds(ctx, prober, 350)
+
+    assert api.sent("usage", "acc-a") == [350]
+    assert view_of(ctx, prober, "a@x.com")["limits"][0]["percent"] == 42
+
+
+def test_a_429_waits_exactly_its_retry_after_keeps_the_last_numbers_and_shows_no_error(world):
+    ctx, _, prober, api = reading_world(world)
+    idle(ctx)
+    cold_start(ctx, prober)
+    api.answers["acc-a"]["usage"] = http_error(429, {"error": {"type": "rate_limit_error"}}, {"Retry-After": "1639"})
+
+    rounds(ctx, prober, 1810)
+
+    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 1810 + 1639
+    a = view_of(ctx, prober, "a@x.com")
+    assert (a["seat"], a["read_at"], a["limits"][0]["percent"], a["read_note"]) == ("team_tier_1", NOW + 10, 42, "HTTP 429")
+    assert "error" not in json.dumps(a)
+    assert 'textContent = "error"' not in cr.ACCOUNTS_PAGE
     assert "a@x.com" not in cr.load_state(ctx)["dead"]
     assert "account_unreadable email=a@x.com reason=HTTP 429" in ctx.out.getvalue()
 
-    later(ctx, cr.PROBE_EVERY + 300)
-    prober.round()
+    rounds(ctx, prober, 1830, 1810 + 1638)
+    assert api.sent("usage", "acc-a") == [10, 1810]
 
-    assert ctx.read_account.calls.count("acc-a") == 3
+    rounds(ctx, prober, 1810 + 1639)
+    assert api.sent("usage", "acc-a") == [10, 1810, 1810 + 1639]
+
+
+def test_readings_survive_a_restart_and_a_cold_start_sends_at_most_one_request_per_10_seconds(world):
+    ctx, _, prober, api = reading_world(world)
+
+    rounds(ctx, prober, 0)
+    assert len(api.calls) == 1
+    rounds(ctx, prober, 5, 9)
+    assert len(api.calls) == 1
+    rounds(ctx, prober, 10)
+    assert len(api.calls) == 2
+    rounds(ctx, prober, 20, 30)
+    assert [t - NOW for _, _, t in api.calls] == [0, 10, 20, 30]
+
+    again = cr.Prober(ctx)
+    assert again.snapshot() == prober.snapshot()
+    rounds(ctx, again, 40, 50, 60)
+
+    assert len(api.calls) == 4
+    a = view_of(ctx, again, "a@x.com")
+    assert (a["seat"], a["read_at"], a["limits"][0]["percent"]) == ("team_tier_1", NOW + 10, 42)
+
+
+def test_on_limit_takes_the_reset_from_the_last_reading_without_asking_the_usage_endpoint(world):
+    ctx, cd, prober, _ = reading_world(world, a=(SEAT, usage(("session", 100, NOW + 1800), ("weekly_all", 100, NOW + 5000),
+                                                             ("weekly_scoped", 50, NOW + 9000))))
+    rounds(ctx, prober, 0, 10)
+    asked = []
+    ctx.usage_reset = lambda tok: asked.append(tok) or NOW + 60
+
+    cr.Rotator(ctx).on_limit(str(cd), [cr.Hit("limit", "usage limit reached", None, "u1")])
+
+    assert asked == []
+    assert cr.load_state(ctx)["limited"]["a@x.com"] == NOW + 5000
+    assert cr.current_email(str(cd)) == "b@x.com"
+
+
+def test_a_probe_failed_account_with_a_seat_recovers_although_usage_answers_429(world):
+    ctx, _, prober, _ = reading_world(world, b=(SEAT_B, http_error(429, {}, {"Retry-After": "600"})))
+    cr._mark_dead(ctx, "b@x.com", ORG_403_TEXT, by="probe")
+
+    cold_start(ctx, prober)
+
+    assert "b@x.com" not in cr.load_state(ctx)["dead"]
+    assert "account_recovered email=b@x.com" in ctx.out.getvalue()
 
 
 def test_an_expired_token_is_not_sent(world):
-    ctx, _, prober = reading_world(world, **{"acc-a": (SEAT, USAGE), "acc-b": (NO_SEAT, USAGE)})
-    later(ctx, 3600)
+    ctx, _, prober, api = reading_world(world)
+    at(ctx, 3600)
 
     prober.round()
 
-    assert ctx.read_account.calls == []
-    assert [a["error"] for a in cr.accounts_view(ctx, prober.snapshot())["accounts"]] == ["token expired", "token expired"]
+    assert api.calls == []
+    assert [a["read_note"] for a in cr.accounts_view(ctx, prober.snapshot())["accounts"]] == ["token expired", "token expired"]
 
 
 def test_the_page_is_served_on_localhost_only(world):
-    ctx, _, prober = reading_world(world, **{"acc-a": (SEAT, USAGE), "acc-b": (NO_SEAT, USAGE)})
-    prober.round()
+    ctx, _, prober, _ = reading_world(world)
+    cold_start(ctx, prober)
     server = cr.serve_accounts(ctx, prober, 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host, port = server.server_address

@@ -8,7 +8,6 @@ import datetime as dt
 import fcntl
 import glob
 import http.server
-import io
 import json
 import os
 import re
@@ -76,9 +75,17 @@ RESTART_COOLDOWN = 1800
 EXIT_WAIT = 30
 SHELLS = ("bash", "zsh", "sh", "fish", "dash")
 IDLE_STOPS = ("end_turn", "stop_sequence")
-PROBE_EVERY = 60
 PROBE_STEP = 5
-PROBE_BACKOFF_MAX = 900
+LIVE_EVERY = 300
+IDLE_EVERY = 1800
+PROFILE_EVERY = 6 * 3600
+RESET_GRACE = 60
+STAGGER = 10
+BACKOFF_MIN = 300
+BACKOFF_MAX = 3600
+READINGS_FILE = "readings.json"
+STATUSLINE_CACHE = ".usage-cache.json"
+CACHE_KINDS = (("five", "session"), ("week", "weekly_all"), ("fable", "weekly_scoped"))
 PAGE_PORT = 8790
 
 
@@ -184,37 +191,31 @@ def real_refresh_oauth(oauth: dict, now_ms: int) -> dict:
             "expiresAt": now_ms + int(d["expires_in"]) * 1000}
 
 
+def oauth_get(url: str, access_token: str) -> dict:
+    """One GET of an OAuth endpoint with access_token. Raises urllib.error.HTTPError when it refuses."""
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}", "anthropic-beta": "oauth-2025-04-20"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def real_read_profile(access_token: str) -> dict:
+    """The OAuth profile of the account owning access_token (one request)."""
+    return oauth_get(PROFILE_URL, access_token)
+
+
+def real_read_usage(access_token: str) -> dict:
+    """The OAuth usage of the account owning access_token (one request)."""
+    return oauth_get(USAGE_URL, access_token)
+
+
 def real_usage_reset(access_token: str) -> float:
     """Epoch at which the account owning access_token gets its usage back, from the OAuth usage endpoint: the latest
     resets_at of its exhausted limits (percent >= 100), or of the active limit when none reads 100. Raises if the
     endpoint cannot be read or names no reset."""
-    req = urllib.request.Request(USAGE_URL, headers={"Authorization": f"Bearer {access_token}", "anthropic-beta": "oauth-2025-04-20"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        limits = json.load(r)["limits"]
+    limits = real_read_usage(access_token)["limits"]
     hit = [x for x in limits if (x.get("percent") or 0) >= 100 and x.get("resets_at")]
     hit = hit or [x for x in limits if x.get("is_active") and x.get("resets_at")]
     return max(dt.datetime.fromisoformat(x["resets_at"]).timestamp() for x in hit)
-
-
-class UsageRefused(urllib.error.HTTPError):
-    """The usage endpoint refused a token whose profile was read: the refusal, carrying that profile."""
-
-    def __init__(self, e: urllib.error.HTTPError, profile: dict):
-        super().__init__(e.filename, e.code, e.msg, e.hdrs, io.BytesIO(e.read()))
-        self.profile = profile
-
-
-def real_read_account(access_token: str) -> tuple:
-    """(profile, usage) of the account owning access_token, from the OAuth profile and usage endpoints. Raises
-    urllib.error.HTTPError when either refuses: UsageRefused, carrying the profile, when only usage does."""
-    headers = {"Authorization": f"Bearer {access_token}", "anthropic-beta": "oauth-2025-04-20"}
-    with urllib.request.urlopen(urllib.request.Request(PROFILE_URL, headers=headers), timeout=15) as r:
-        profile = json.load(r)
-    try:
-        with urllib.request.urlopen(urllib.request.Request(USAGE_URL, headers=headers), timeout=15) as r:
-            return profile, json.load(r)
-    except urllib.error.HTTPError as e:
-        raise UsageRefused(e, profile) from None
 
 
 class Ctx:
@@ -225,7 +226,7 @@ class Ctx:
                  tmux_send: Callable = real_tmux_send, tmux_capture: Callable = real_tmux_capture, out=None,
                  token_email: Callable = real_token_email, claude_login: Callable = real_claude_login,
                  usage_reset: Callable = real_usage_reset, refresh_oauth: Callable = real_refresh_oauth,
-                 read_account: Callable = real_read_account):
+                 read_profile: Callable = real_read_profile, read_usage: Callable = real_read_usage):
         self.root = Path(root)
         self.now = now
         self.sleep = sleep
@@ -236,7 +237,8 @@ class Ctx:
         self.claude_login = claude_login
         self.usage_reset = usage_reset
         self.refresh_oauth = refresh_oauth
-        self.read_account = read_account
+        self.read_profile = read_profile
+        self.read_usage = read_usage
         self.out = out or sys.stdout
         self._depth = 0
         self._fh = None
@@ -1301,6 +1303,8 @@ class Rotator:
         cur = current_email(cd)
         held = load_state(ctx)["limited"].get(cur, 0) if cur else 0
         until = next((h.resets for h in fresh if h.resets), None) or (held if held > ctx.now() else None)
+        if until is None and cur:
+            until = reading_reset(ctx, cur)
         if until is None:
             try:
                 until = ctx.usage_reset(live_oauth(cd)["accessToken"])
@@ -1484,88 +1488,209 @@ def limits_of(usage) -> Optional[list]:
              "is_active": x.get("is_active")} for x in limits if isinstance(x, dict)]
 
 
-class Prober:
-    """Reads every enrolled account's profile and usage about every PROBE_EVERY seconds for the accounts page, and
-    feeds refusals into the rotation. It owns its Ctx: Ctx.lock is not safe to share across threads.
+def load_readings(ctx: Ctx) -> dict:
+    """The accounts page reader's last readings, {email: reading}, as it persisted them."""
+    return read_json(ctx.root / READINGS_FILE, {})
 
-    readings[email] holds the last values read (seat, limits, read_at), the last error and when it happened, and when
-    the account is read next. A value never read stays None.
+
+def reading_reset(ctx: Ctx, email: str) -> Optional[float]:
+    """The latest resets_at, still ahead, among the limits at >= 100 % in email's last reading; None when there is none."""
+    now = ctx.now()
+    return max((x["resets_at"] for x in (load_readings(ctx).get(email) or {}).get("limits") or []
+                if (x.get("percent") or 0) >= 100 and x.get("resets_at") and x["resets_at"] > now), default=None)
+
+
+def statusline_cache(cd: str) -> Optional[dict]:
+    """The usage cache the statusline keeps in cd ({"fetched", "five", "week", "fable"}); None when it is missing,
+    empty (its last read failed) or names no fetch time."""
+    try:
+        text = (Path(cd) / STATUSLINE_CACHE).read_text()
+    except FileNotFoundError:
+        return None
+    doc = json.loads(text) if text.strip() else None
+    return doc if isinstance(doc, dict) and doc.get("fetched") else None
+
+
+def cache_limits(doc: dict, prev: Optional[list]) -> list:
+    """The limits a statusline cache gives (five as session, week as weekly_all, fable as weekly_scoped), keeping the
+    group of the same kind in prev."""
+    out = []
+    for key, kind in CACHE_KINDS:
+        w = doc.get(key)
+        if isinstance(w, dict):
+            base = next((x for x in prev or [] if x["kind"] == kind), {"kind": kind, "group": None})
+            out.append({"kind": kind, "group": base["group"], "percent": w.get("pct"), "severity": None,
+                        "resets_at": w.get("reset"), "is_active": None})
+    return out
+
+
+def next_read(limits: Optional[list], now: float) -> float:
+    """When an idle account is read next: just after its first reset still ahead, at most IDLE_EVERY from now."""
+    return min([now + IDLE_EVERY] + [x["resets_at"] + RESET_GRACE for x in limits or []
+                                     if x.get("resets_at") and x["resets_at"] > now])
+
+
+BLANK_READING = {"seat": None, "limits": None, "read_at": None, "error": None, "error_at": None, "profile_at": None,
+                 "asked_at": None, "next": 0, "retry": None, "backoff": None, "live": None}
+
+
+class Prober:
+    """Reads each enrolled account's seat (profile) and usage for the accounts page, only when a value can have
+    changed, and feeds refusals into the rotation. It owns its Ctx: Ctx.lock is not safe to share across threads.
+
+    The live account of a config dir takes the statusline's fresh usage cache and is read by us at most every
+    LIVE_EVERY when there is none; an idle account is read when it stops being live, just after each of its resets,
+    and otherwise every IDLE_EVERY; the profile on first sight, every PROFILE_EVERY and right after a 401/403. A 429 or
+    a network error keeps the last reading and waits Retry-After, else BACKOFF_MIN doubling up to BACKOFF_MAX. At most
+    one request goes out every STAGGER seconds.
+
+    readings[email] (persisted in READINGS_FILE) holds the last values read (seat, limits, read_at), the last error and
+    when it happened, when the profile and usage were last asked for (profile_at, asked_at), the next scheduled usage
+    read (next), the earliest next request after a failure (retry), and the config dir it is live on (live).
     """
 
     def __init__(self, ctx: Ctx):
         self.ctx = ctx
-        self.readings: dict = {}
+        self.readings: dict = {e: {**BLANK_READING, **r} for e, r in load_readings(ctx).items()}
         self.guard = threading.Lock()
+        self.asked = float("-inf")
 
     def snapshot(self) -> dict:
         with self.guard:
             return copy.deepcopy(self.readings)
 
+    def reading(self, email: str) -> dict:
+        return self.readings.get(email) or BLANK_READING
+
     def note(self, email: str, **kv) -> None:
         with self.guard:
-            self.readings.setdefault(email, {"seat": None, "limits": None, "read_at": None, "error": None,
-                                             "error_at": None, "backoff": PROBE_EVERY, "next": 0}).update(kv)
+            self.readings.setdefault(email, dict(BLANK_READING)).update(kv)
+            ensure_private_dir(self.ctx.root)
+            atomic_write_json(self.ctx.root / READINGS_FILE, self.readings)
 
     def round(self) -> None:
-        """Read every enrolled account whose next reading is due."""
+        """Take fresh statusline caches, then send the due requests in order, none within STAGGER of the last one."""
         ctx = self.ctx
-        for email in dict.fromkeys(load_config(ctx)["order"] + [s["email"] for s in list_slots(ctx)]):
-            if ctx.now() >= self.readings.get(email, {}).get("next", 0):
-                self.read(email)
+        with ctx.lock():
+            cfg, st = load_config(ctx), load_state(ctx)
+            on: dict = {}
+            for cd in cfg["config_dirs"]:
+                email = current_email(cd) if Path(cd).is_dir() else None
+                if email:
+                    on.setdefault(email, cd)
+            emails = list(dict.fromkeys(cfg["order"] + [s["email"] for s in list_slots(ctx)]))
+        for email in emails:
+            endpoint = self.due(email, on.get(email), st)
+            if endpoint is None:
+                continue
+            if ctx.now() < self.asked + STAGGER:
+                return
+            self.read(email, endpoint)
 
     def run(self) -> None:
         while True:
             self.round()
             self.ctx.sleep(PROBE_STEP)
 
+    def due(self, email: str, cd: Optional[str], st: dict) -> Optional[str]:
+        """The endpoint ("profile" or "usage") email is due a request on, or None. cd is the config dir it is live on."""
+        now, r = self.ctx.now(), self.reading(email)
+        if r["live"] and not cd:
+            self.note(email, live=None, next=now)
+        elif cd and r["live"] != cd:
+            self.note(email, live=cd)
+        r = self.reading(email)
+        switched = st["switched_at"].get(cd, 0) if cd else 0
+        cached = bool(cd) and self.take_cache(email, cd, switched, now)
+        if r["retry"] and now < r["retry"]:
+            return None
+        if r["profile_at"] is None or now >= r["profile_at"] + PROFILE_EVERY:
+            return "profile"
+        if cd:
+            usage = not cached and now >= max(r["asked_at"] or 0, switched) + LIVE_EVERY
+        else:
+            usage = now >= r["next"]
+        if usage and (st["dead"].get(email) or {}).get("by") == "probe" and r["profile_at"] < r["next"]:
+            return "profile"
+        return "usage" if usage else None
+
+    def take_cache(self, email: str, cd: str, switched: float, now: float) -> bool:
+        """Take cd's statusline cache as email's usage when it was fetched after the switch and within LIVE_EVERY."""
+        doc = statusline_cache(cd)
+        if doc is None or doc["fetched"] <= switched or now - doc["fetched"] > LIVE_EVERY:
+            return False
+        r = self.reading(email)
+        if (r["read_at"] or 0) < doc["fetched"]:
+            self.note(email, limits=cache_limits(doc, r["limits"]), read_at=doc["fetched"], error=None, error_at=None)
+        return True
+
     def same_token(self, email: str, token: str) -> bool:
         return (probe_token(self.ctx, email) or {}).get("accessToken") == token
 
-    def read(self, email: str) -> None:
-        """Read one account. Never refreshes a token: an expired one is not sent. A 401/403 marks the account failed;
-        a reading that works puts back an account this reader failed. Anything else keeps the last values and backs off."""
+    def read(self, email: str, endpoint: str) -> None:
+        """Ask one endpoint about one account. Never refreshes a token: an expired one is not sent. A 401/403 marks the
+        account failed; a 429 or network error keeps the last values and backs off."""
         ctx = self.ctx
         with ctx.lock():
             oauth = probe_token(ctx, email) or {}
         now, token, exp = ctx.now(), oauth.get("accessToken"), oauth.get("expiresAt")
         if not token or (exp is not None and exp <= now * 1000):
-            self.note(email, error="token expired" if token else "no token", error_at=now, next=now + PROBE_EVERY)
+            self.note(email, error="token expired" if token else "no token", error_at=now, retry=now + LIVE_EVERY)
             return
+        self.asked = now
+        asked = {"asked_at": now} if endpoint == "usage" else {}
         try:
-            profile, usage = ctx.read_account(token)
-            seat, limits = seat_of(profile), limits_of(usage)
+            if endpoint == "profile":
+                seat = seat_of(ctx.read_profile(token))
+            else:
+                limits = limits_of(ctx.read_usage(token))
         except urllib.error.HTTPError as e:
-            self.refused(email, token, e, now)
+            self.refused(email, endpoint, token, e, now)
             return
         except (urllib.error.URLError, OSError, ValueError) as e:
-            self.back_off(email, f"{type(e).__name__} {e}"[:240], None, now)
+            self.back_off(email, f"{type(e).__name__} {e}"[:240], None, now, asked)
             return
-        self.note(email, seat=seat, limits=limits, read_at=now, error=None, error_at=None, backoff=PROBE_EVERY,
-                  next=now + PROBE_EVERY)
-        with ctx.lock():
-            st = load_state(ctx)
-            if (st["dead"].get(email) or {}).get("by") == "probe" and self.same_token(email, token):
-                st["dead"].pop(email)
-                save_state(ctx, st)
-                ctx.log("account_recovered", email=email)
+        if endpoint == "profile":
+            self.note(email, seat=seat, profile_at=now, error=None, error_at=None, retry=None, backoff=None)
+            return
+        self.note(email, limits=limits, read_at=now, next=next_read(limits, now), error=None, error_at=None, retry=None,
+                  backoff=None, **asked)
+        self.recover(email, token)
 
-    def refused(self, email: str, token: str, e: urllib.error.HTTPError, now: float) -> None:
+    def refused(self, email: str, endpoint: str, token: str, e: urllib.error.HTTPError, now: float) -> None:
         text = refusal_text(e.code, e.read())
-        if isinstance(e, UsageRefused) and seat_of(e.profile):
-            self.note(email, seat=seat_of(e.profile))
+        asked = {"asked_at": now} if endpoint == "usage" else {}
         if e.code not in REFUSED_STATUSES:
-            self.back_off(email, text, retry_after(e), now)
+            self.back_off(email, text, retry_after(e), now, asked)
+            if endpoint == "usage":
+                self.recover(email, token)
             return
-        self.note(email, error=text, error_at=now, backoff=PROBE_EVERY, next=now + PROBE_EVERY)
+        later = {"next": now + IDLE_EVERY} if endpoint == "usage" else {"retry": now + IDLE_EVERY}
+        self.note(email, error=text, error_at=now, profile_at=None, backoff=None, **asked, **later)
         with self.ctx.lock():
             if not is_dead(load_state(self.ctx), email) and self.same_token(email, token):
                 _mark_dead(self.ctx, email, text, by="probe")
 
-    def back_off(self, email: str, text: str, wait: Optional[int], now: float) -> None:
-        with self.guard:
-            backoff = min(self.readings.get(email, {}).get("backoff", PROBE_EVERY) * 2, PROBE_BACKOFF_MAX)
-        self.note(email, error=text, error_at=now, backoff=backoff, next=now + (wait or backoff))
-        self.ctx.log("account_unreadable", email=email, reason=text, retry=fmt_ts(now + (wait or backoff)))
+    def back_off(self, email: str, text: str, wait: Optional[int], now: float, asked: dict) -> None:
+        backoff = self.reading(email)["backoff"]
+        if wait is None:
+            backoff = BACKOFF_MIN if backoff is None else min(backoff * 2, BACKOFF_MAX)
+            wait = backoff
+        self.note(email, error=text, error_at=now, retry=now + wait, backoff=backoff, **asked)
+        self.ctx.log("account_unreadable", email=email, reason=text, retry=fmt_ts(now + wait))
+
+    def recover(self, email: str, token: str) -> None:
+        """Put back an account this reader failed once its seat, read since the failure, is assigned and usage did not
+        refuse it."""
+        r = self.reading(email)
+        if r["profile_at"] is None or r["seat"] == "unassigned":
+            return
+        with self.ctx.lock():
+            st = load_state(self.ctx)
+            if (st["dead"].get(email) or {}).get("by") == "probe" and self.same_token(email, token):
+                st["dead"].pop(email)
+                save_state(self.ctx, st)
+                self.ctx.log("account_recovered", email=email)
 
 
 def cached_title(cd: str, info: dict, cache: dict) -> Optional[str]:
@@ -1580,7 +1705,8 @@ def cached_title(cd: str, info: dict, cache: dict) -> Optional[str]:
 
 def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> dict:
     """What the accounts page shows, built from named fields only (never a token): every enrolled account with its
-    state, seat, limits, token expiry and last reading, and every watched config dir with its account and sessions.
+    state, seat, limits, token expiry, when it was last read and why the last try failed (read_note, never shown on a
+    failed account, whose reason is its failure), and every watched config dir with its account and sessions.
     Times are epoch seconds. Takes no lock."""
     cfg, st, now = load_config(ctx), load_state(ctx), ctx.now()
     titles = {} if titles is None else titles
@@ -1598,9 +1724,10 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
             "state": "failed" if dead else "active" if active else "limited" if limited else "available",
             "limited_until": st["limited"][email] if limited else None,
             "failed": {"since": dead["since"], "reason": dead["reason"],
-                       "retry": r.get("next") if dead.get("by") == "probe" else last_try(st, email) + RENEW_EVERY} if dead else None,
+                       "retry": max(r.get("next") or 0, r.get("retry") or 0) if dead.get("by") == "probe"
+                       else last_try(st, email) + RENEW_EVERY} if dead else None,
             "seat": r.get("seat"), "limits": r.get("limits"), "token_expires": exp / 1000 if exp else None,
-            "read_at": r.get("read_at"), "error": r.get("error"), "error_at": r.get("error_at")})
+            "read_at": r.get("read_at"), "read_note": None if dead else r.get("error")})
     procs = ctx.list_procs()
     view_dirs = []
     for cd in dirs:
@@ -1672,7 +1799,6 @@ h1{margin:0;font-size:20px;font-weight:600;line-height:1.3}
 .anno .free{position:static;display:block;text-align:right}
 .read{font-size:11px;color:var(--mute);padding-top:2px}
 .read.stale{color:var(--amber)}
-.read.err{color:var(--red)}
 @media (max-width:720px){
 .page{padding:20px 16px 40px}
 .thead{display:none}
@@ -1816,11 +1942,10 @@ function fillTimeline(c, a) {
   }
 }
 function fillRead(c, a) {
-  c.read.className = "read m r"; c.read.title = "";
+  c.read.className = "read m r"; c.read.title = a.read_note || "";
   delete c.read.dataset.since;
-  if (a.error) { c.read.classList.add("err"); c.read.textContent = "error"; c.read.title = a.error; }
-  else if (a.read_at != null) c.read.dataset.since = a.read_at;
-  else c.read.textContent = "—";
+  if (a.read_at != null) c.read.dataset.since = a.read_at;
+  else c.read.textContent = "not read yet";
 }
 function summary(v, sorted) {
   const sum = $("summary"), active = sorted.filter(a => a.state === "active");
@@ -1864,8 +1989,8 @@ function tick() {
   }
   for (const e of document.querySelectorAll("[data-since]")) {
     const s = t - Number(e.dataset.since);
-    e.textContent = age(s);
-    e.classList.toggle("stale", s > 180);
+    e.textContent = "read " + age(s) + " ago";
+    e.classList.toggle("stale", s > 1800);
   }
 }
 async function load() {
