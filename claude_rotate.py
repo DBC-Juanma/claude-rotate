@@ -1615,80 +1615,321 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
 
 ACCOUNTS_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>Claude accounts</title><link rel="icon" href="data:,">
 <style>
-:root{--bg:#fafaf9;--fg:#1c1917;--mute:#78716c;--line:#e7e5e4;--bar:#e7e5e4;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--act:#2563eb}
-@media (prefers-color-scheme:dark){:root{--bg:#1c1917;--fg:#f5f5f4;--mute:#a8a29e;--line:#44403c;--bar:#44403c}}
-body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}
-h1{font-size:18px;margin:0 0 4px}#status{color:var(--mute);margin-bottom:12px}
-.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:900px}
-th,td{text-align:left;vertical-align:top;padding:6px 8px;border-bottom:1px solid var(--line)}
-th{font-weight:600;color:var(--mute);font-size:12px}.mute{color:var(--mute);font-size:12px}
-.bar{height:5px;background:var(--bar);border-radius:3px;margin:2px 0;width:110px}.bar i{display:block;height:100%;border-radius:3px}
-.st-active{color:var(--act);font-weight:600}.st-failed{color:var(--bad);font-weight:600}.st-limited{color:var(--warn)}.st-available{color:var(--ok)}
-.err{color:var(--bad);font-size:12px}tr.sess td{border-bottom:none;padding-top:0}.sess ul{margin:0;padding-left:18px}
-</style></head><body>
-<h1>Claude accounts</h1><div id="status">loading</div>
-<div class="wrap"><table><thead><tr><th>Account</th><th>State</th><th>Seat</th><th>5 hours</th><th>Weekly</th>
-<th>Weekly scoped</th><th>Token expires</th><th>Read</th><th>Last read error</th></tr></thead><tbody id="rows"></tbody></table></div>
+:root{--bg:#0e1829;--card:#15233b;--card-hi:#1a2b48;--line:#243858;--track:#0b1424;--fg:#e9eff8;--soft:#b8c6da;--mute:#8396b3;--faint:#566b8c;
+--serve:#5ccbff;--ok:#46d39a;--warn:#f2b544;--bad:#ff6474;--r:12px}
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;padding:28px 32px 48px;background:var(--bg);color:var(--fg);
+font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,Cantarell,"Noto Sans",sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+.page{max-width:1400px;margin:0 auto}
+header{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,440px);gap:20px 48px;align-items:end;padding-bottom:26px;margin-bottom:26px;border-bottom:1px solid var(--line)}
+.serving{display:flex;gap:18px;align-items:flex-start;min-width:0}
+.beacon{flex:none;width:16px;height:16px;margin-top:.9em;border-radius:50%;background:var(--serve);box-shadow:0 0 0 0 rgba(92,203,255,.55);animation:beacon 2s ease-out infinite}
+.beacon.off{background:var(--bad);animation:none;box-shadow:none}
+@keyframes beacon{0%{box-shadow:0 0 0 0 rgba(92,203,255,.55)}70%{box-shadow:0 0 0 14px rgba(92,203,255,0)}100%{box-shadow:0 0 0 0 rgba(92,203,255,0)}}
+.who{font-size:clamp(28px,4.4vw,54px);font-weight:750;line-height:1.05;letter-spacing:-.025em;overflow-wrap:anywhere}
+.who .dom{display:inline-block;color:var(--faint);font-weight:400}
+.who.none{color:var(--bad)}
+.where{color:var(--soft);margin-top:8px}
+.where b{color:var(--fg);font-weight:600}
+.fleet{display:flex;gap:4px;height:12px;margin-bottom:12px}
+.fleet i{flex:1;border-radius:3px;transition:background-color .6s}
+.fleet .active{background:var(--serve)}.fleet .available{background:var(--ok)}.fleet .limited{background:var(--warn)}.fleet .failed{background:var(--bad);opacity:.55}
+.tally{display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--soft)}
+.tally b{font-size:22px;font-weight:700;margin-right:5px;color:var(--fg)}
+.tally .serve b{color:var(--ok)}.tally .lim b{color:var(--warn)}.tally .dead b{color:var(--bad)}
+.tally .zero b{color:var(--faint)}
+.next{margin-top:10px;color:var(--soft)}
+.next b{color:var(--fg);font-weight:600}
+#status{grid-column:1/-1;color:var(--faint);font-size:13px}
+#status.err{color:var(--bad)}
+body.offline .grid{opacity:.55;filter:saturate(.5)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:18px;align-items:start;transition:opacity .4s}
+.card{position:relative;background:var(--card);border:1px solid var(--line);border-left:5px solid var(--edge,var(--line));border-radius:var(--r);padding:18px 20px 14px;min-width:0}
+.card.active{--edge:var(--serve);background:var(--card-hi);grid-column:span 2}
+.card.available{--edge:var(--ok)}
+.card.limited{--edge:var(--warn)}
+.card.failed{--edge:var(--bad);background:repeating-linear-gradient(-45deg,transparent 0 9px,rgba(255,100,116,.035) 9px 18px),#131d2f;border-color:#2a3247;border-left-color:var(--bad)}
+.card.failed .head,.card.failed .foot{opacity:.72}
+.head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin-bottom:16px}
+.email{flex:1 1 100%;min-width:0;font-size:19px;font-weight:650;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.email span{color:var(--faint);font-weight:400}
+.badge,.chip{display:inline-flex;align-items:center;gap:7px;font-size:13px;line-height:1;padding:5px 10px;border-radius:999px;white-space:nowrap}
+.badge{font-weight:650;color:var(--bg);background:var(--edge)}
+.badge .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.card.active .badge .dot{animation:blink 2s ease-in-out infinite}
+@keyframes blink{50%{opacity:.25}}
+.chip{border:1px solid var(--line);color:var(--soft)}
+.chip.noseat{border-color:rgba(255,100,116,.6);color:var(--bad);font-weight:600}
+.chip.unknown{color:var(--faint);border-style:dashed}
+.main{min-width:0}
+.card.active .main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
+.meters{display:grid;gap:16px}
+.meter{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:6px 12px}
+.meter .name{color:var(--soft)}
+.meter .pct{font-size:28px;font-weight:750;line-height:1;letter-spacing:-.02em}
+.track{grid-column:1/-1;position:relative;height:18px;border-radius:5px;background:var(--track);overflow:hidden;box-shadow:inset 0 0 0 1px rgba(255,255,255,.04)}
+.track i{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:5px 0 0 5px;transition:width 1.1s cubic-bezier(.2,.8,.2,1),background-color 1.1s}
+.track::after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent 0 calc(5% - 2px),var(--seg,var(--card)) calc(5% - 2px) 5%)}
+.card.active .track{--seg:var(--card-hi)}
+.meter .reset{grid-column:1/-1;font-size:13px;color:var(--mute)}
+.meter.quiet .pct{color:var(--faint)}
+.meter.quiet .reset{color:var(--faint)}
+.note{color:var(--mute);margin:0}
+.state{margin-top:16px}
+.free{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px}
+.free .big{font-size:36px;font-weight:750;letter-spacing:-.02em;color:var(--warn);line-height:1.1}
+.free .at{color:var(--mute);font-size:13px}
+.reason{font-size:17px;font-weight:600;color:#ffb3ba;margin:0 0 10px}
+.facts{display:grid;gap:4px;color:var(--soft);font-size:14px}
+.facts .soon{color:var(--fg)}
+.sessions h3{margin:0 0 10px;font-size:14px;font-weight:600;color:var(--soft)}
+.sessions h3 span{color:var(--faint);font-weight:400}
+.sessions ul{list-style:none;margin:0 0 14px;padding:0;display:grid;gap:2px}
+.sessions li{display:grid;grid-template-columns:10px minmax(0,1fr) auto auto;align-items:center;gap:10px;padding:5px 8px;border-radius:7px;font-size:14px}
+.sessions li:nth-child(odd){background:rgba(255,255,255,.025)}
+.sessions .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sessions .t.untitled{color:var(--faint);font-style:italic}
+.sessions .s{font-size:12px;color:var(--mute)}
+.sessions .p{font-size:12px;color:var(--faint);font-family:inherit}
+.sdot{width:9px;height:9px;border-radius:50%;border:2px solid var(--faint)}
+.busy .sdot{border-color:var(--ok);background:var(--ok);animation:blink 1.4s ease-in-out infinite}
+.busy .s{color:var(--ok)}
+.idle .sdot{border-color:var(--mute)}
+.shell .sdot{border-radius:2px;border-color:var(--faint)}
+.foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 14px;margin-top:16px;padding-top:10px;border-top:1px solid var(--line);font-size:12.5px;color:var(--faint)}
+.foot .stale,.foot .rerr{color:#c9a25a}
+.foot .stale::before,.foot .rerr::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:1px}
+.foot .rerr{flex-basis:100%;order:3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card.failed .foot .rerr{color:var(--faint)}
+.card.failed .foot .rerr::before{display:none}
+[hidden]{display:none!important}
+@media (max-width:900px){header{grid-template-columns:1fr}}
+@media (max-width:760px){
+body{padding:20px 16px 40px}
+.card.active{grid-column:auto}
+.card.active .main{grid-template-columns:1fr;gap:20px}
+.grid{grid-template-columns:minmax(0,1fr)}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body><div class="page">
+<header>
+<div class="serving"><span class="beacon" id="beacon"></span><div><div class="who" id="who">loading</div><div class="where" id="where"></div></div></div>
+<div><div class="fleet" id="fleet"></div><div class="tally" id="tally"></div><div class="next" id="next"></div></div>
+<div id="status">loading</div>
+</header>
+<main class="grid" id="grid"></main>
+</div>
 <script>
-const when = t => t == null ? "unknown" : new Date(t * 1000).toLocaleString();
-function ago(s) { s = Math.max(0, Math.round(s)); return s < 90 ? s + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
-function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
-function limitCell(a, kind, now) {
-  const td = el("td");
-  if (a.limits == null) { td.append(el("div", "unknown", "mute")); return td; }
-  const hits = a.limits.filter(l => l.kind === kind);
-  if (!hits.length) td.append(el("div", "none", "mute"));
-  for (const l of hits) {
-    const p = l.percent == null ? null : Number(l.percent);
-    td.append(el("div", (l.group ? l.group + " " : "") + (p == null ? "unknown" : p + "%")));
-    const bar = el("div", null, "bar"), fill = el("i");
-    fill.style.width = Math.min(100, p || 0) + "%";
-    fill.style.background = p >= 100 ? "var(--bad)" : p >= 80 ? "var(--warn)" : "var(--ok)";
-    bar.append(fill); td.append(bar);
-    td.append(el("div", l.resets_at == null ? "not started" : "resets " + when(l.resets_at), "mute"));
-  }
-  return td;
+const ORDER = {active: 0, available: 1, limited: 2, failed: 3};
+const KINDS = [["session", "5 h session"], ["weekly_all", "weekly"], ["weekly_scoped", "weekly scoped"]];
+const STATE_WORD = {active: "serving", available: "available", limited: "limited", failed: "failed"};
+const cards = new Map();
+let offset = 0;
+const now = () => Date.now() / 1000 + offset;
+const $ = id => document.getElementById(id);
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+const p2 = n => String(n).padStart(2, "0");
+function dur(s) {
+  s = Math.max(0, Math.floor(s));
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  if (d) return d + "d " + h + "h " + p2(m) + "m";
+  if (h) return h + "h " + p2(m) + "m " + p2(x) + "s";
+  if (m) return m + "m " + p2(x) + "s";
+  return x + "s";
 }
-function stateCell(a) {
-  const td = el("td");
-  if (a.failed) {
-    td.append(el("div", "FAILED since " + when(a.failed.since), "st-failed"));
-    td.append(el("div", a.failed.reason, "err"));
-    td.append(el("div", "tried again " + when(a.failed.retry), "mute"));
-  }
-  if (a.active_on.length) td.append(el("div", "active on " + a.active_on.join(", "), "st-active"));
-  if (a.limited_until) td.append(el("div", "limited until " + when(a.limited_until), "st-limited"));
-  if (!a.failed && !a.active_on.length && !a.limited_until) td.append(el("div", "available", "st-available"));
-  if (!a.enrolled) td.append(el("div", "not enrolled", "err"));
-  return td;
+function ago(s) {
+  s = Math.max(0, Math.round(s));
+  return s < 90 ? s + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 172800 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago";
 }
-function render(v) {
-  const rows = document.getElementById("rows"); rows.replaceChildren();
-  for (const a of v.accounts) {
-    const tr = el("tr");
-    tr.append(el("td", a.email), stateCell(a), el("td", a.seat == null ? "unknown" : a.seat),
-      limitCell(a, "session", v.now), limitCell(a, "weekly_all", v.now), limitCell(a, "weekly_scoped", v.now),
-      el("td", when(a.token_expires)), el("td", a.read_at == null ? "never read" : ago(v.now - a.read_at)));
-    const err = el("td");
-    if (a.error) { err.append(el("div", a.error, "err")); err.append(el("div", ago(v.now - a.error_at), "mute")); }
-    tr.append(err); rows.append(tr);
-    for (const d of v.dirs.filter(d => d.email === a.email)) {
-      const s = el("tr", null, "sess"), td = el("td"); td.colSpan = 9;
-      td.append(el("div", d.dir + ": " + (d.sessions.length ? d.sessions.length + " session(s)" : "no sessions"), "mute"));
-      const ul = el("ul");
-      for (const x of d.sessions) ul.append(el("li", ["pid " + x.pid, x.pane || "no pane", x.title || "untitled", x.status || "status unknown"].join(" · ")));
-      td.append(ul); s.append(td); rows.append(s);
+const at = t => new Date(t * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
+function local(email) { const i = email.indexOf("@"); return i < 0 ? [email, ""] : [email.slice(0, i), email.slice(i)]; }
+function shortDir(d) { const p = d.split("/"); return p[1] === "home" && p.length > 2 ? "~/" + p.slice(3).join("/") : d; }
+function shortPane(p) { if (!p) return "no pane"; const t = p.split(":").pop(); return t.split("_").pop().slice(0, 8); }
+function until(e, t, pre, done) { e.dataset.until = t; e.dataset.pre = pre; e.dataset.done = done; return e; }
+function since(e, t, pre, stale) { e.dataset.since = t; e.dataset.pre = pre; if (stale) e.dataset.stale = stale; return e; }
+function hue(p, sev) {
+  let h = Math.max(0, Math.min(145, 145 - p * 1.45));
+  if (sev === "critical") h = 0; else if (sev === "warning") h = Math.min(h, 38);
+  return h;
+}
+function plainReason(a) {
+  const r = String(a.failed.reason || "").toLowerCase();
+  if (r.includes("refresh token expired") || r.includes("invalid_grant")) return "refresh token expired: needs a new login";
+  if (a.seat === "unassigned" || r.includes("oauth_not_allowed")) return "no Claude Code seat";
+  if (r.includes("429")) return "rate limited by Anthropic";
+  if (r.includes("401") || r.includes("403")) return "login refused: needs a new login";
+  return a.failed.reason || "unknown failure";
+}
+function plainError(e) { const r = e.toLowerCase(); return r.includes("429") ? "rate limited" : e; }
+
+function card(email) {
+  let c = cards.get(email);
+  if (c) return c;
+  c = {root: el("article", "card"), head: el("div", "head"), main: el("div", "main"), left: el("div"), meters: el("div", "meters"),
+       state: el("div", "state"), side: el("div", "sessions"), foot: el("div", "foot"), rows: {}};
+  for (const [kind, label] of KINDS) {
+    const r = {box: el("div", "meter"), pct: el("span", "pct"), fill: el("i"), reset: el("span", "reset")};
+    const track = el("div", "track"); track.append(r.fill);
+    r.box.append(el("span", "name", label), r.pct, track, r.reset);
+    c.meters.append(r.box); c.rows[kind] = r;
+  }
+  c.left.append(c.meters, c.state); c.main.append(c.left, c.side);
+  c.root.append(c.head, c.main, c.foot);
+  cards.set(email, c);
+  return c;
+}
+function meter(r, l) {
+  if (!l) { r.box.hidden = true; return; }
+  r.box.hidden = false;
+  const p = l.percent == null ? null : Math.max(0, Number(l.percent));
+  const color = "hsl(" + hue(p || 0, l.severity) + " 78% 60%)";
+  r.fill.style.width = Math.min(100, p || 0) + "%";
+  r.fill.style.backgroundColor = color;
+  r.pct.textContent = p == null ? "?" : Math.round(p) + "%";
+  r.pct.style.color = p ? color : "";
+  r.box.classList.toggle("quiet", !p && l.resets_at == null);
+  delete r.reset.dataset.until;
+  if (l.resets_at != null) until(r.reset, l.resets_at, "resets in ", "resetting now");
+  else r.reset.textContent = p ? "reset time unknown" : "not started";
+}
+function fillHead(c, a) {
+  const [name, dom] = local(a.email), em = el("div", "email", name);
+  em.append(el("span", null, dom)); em.title = a.email;
+  const badge = el("span", "badge"), dot = el("span", "dot");
+  dot.style.animationDelay = -(Date.now() % 2000) + "ms";
+  badge.append(dot, STATE_WORD[a.state] || a.state);
+  const seat = a.seat == null ? el("span", "chip unknown", "seat unknown") : a.seat === "unassigned" ? el("span", "chip noseat", "no seat") : el("span", "chip", a.seat.split("_").join(" "));
+  c.head.replaceChildren(em, badge, seat);
+  if (!a.enrolled) c.head.append(el("span", "chip noseat", "not enrolled"));
+}
+function fillState(c, a, dirs) {
+  c.state.replaceChildren(); c.side.replaceChildren();
+  c.side.hidden = a.state !== "active";
+  if (a.state === "failed") {
+    const why = el("p", "reason", plainReason(a)); why.title = a.failed.reason;
+    const facts = el("div", "facts");
+    facts.append(a.failed.retry != null ? until(el("span", "soon"), a.failed.retry, "tried again in ", "trying again now") : el("span", null, "not retried on its own"));
+    facts.append(since(el("span"), a.failed.since, "failing since "));
+    c.state.append(why, facts);
+  } else if (a.state === "limited" && a.limited_until) {
+    const f = el("div", "free");
+    f.append(el("span", null, "free in"), until(el("span", "big"), a.limited_until, "", "free now"), el("span", "at", at(a.limited_until)));
+    c.state.append(f);
+  } else if (a.limits == null) {
+    c.state.append(el("p", "note", "no usage reading yet"));
+  }
+  if (a.state === "active") {
+    for (const d of dirs.filter(d => d.email === a.email)) {
+      const busy = d.sessions.filter(s => s.status === "busy").length;
+      const h = el("h3", null, shortDir(d.dir) + " ");
+      h.append(el("span", null, d.sessions.length + (d.sessions.length === 1 ? " session" : " sessions") + (busy ? ", " + busy + " busy" : "")));
+      const ul = el("ul"), rank = s => s === "busy" ? 0 : s === "idle" ? 1 : 2;
+      for (const s of [...d.sessions].sort((x, y) => rank(x.status) - rank(y.status))) {
+        const li = el("li", s.status || "unknown"), dot = el("span", "sdot");
+        dot.style.animationDelay = -(Date.now() % 1400) + "ms";
+        const t = el("span", s.title ? "t" : "t untitled", s.title || "untitled"); t.title = (s.title || "untitled") + " (pid " + s.pid + ")";
+        li.append(dot, t, el("span", "s", s.status || "unknown"), el("span", "p", shortPane(s.pane)));
+        ul.append(li);
+      }
+      if (!d.sessions.length) ul.append(el("li", "unknown", "no sessions"));
+      c.side.append(h, ul);
     }
   }
-  document.getElementById("status").textContent = "updated " + new Date(v.now * 1000).toLocaleTimeString() + " · refreshes every 5 s";
+}
+function fillFoot(c, a) {
+  c.foot.replaceChildren();
+  c.foot.append(a.read_at == null ? el("span", null, "never read") : since(el("span"), a.read_at, "read ", 180));
+  if (a.token_expires != null) c.foot.append(until(el("span"), a.token_expires, "token valid ", "token expired"));
+  if (a.error) {
+    const e = el("span", "rerr");
+    e.title = a.error;
+    since(e, a.error_at, "last read failed: " + plainError(a.error) + ", ");
+    c.foot.append(e);
+  }
+}
+function header(v, sorted) {
+  const active = sorted.filter(a => a.state === "active"), who = $("who");
+  who.replaceChildren(); who.classList.toggle("none", !active.length);
+  $("beacon").classList.toggle("off", !active.length);
+  if (!active.length) who.textContent = "no account is serving";
+  active.forEach((a, i) => { const [n, d] = local(a.email); if (i) who.append(el("br")); who.append(n); who.append(el("span", "dom", d)); });
+  const where = $("where"); where.replaceChildren();
+  for (const d of v.dirs.filter(d => active.some(a => a.email === d.email))) {
+    const busy = d.sessions.filter(s => s.status === "busy").length;
+    where.append("serving ", el("b", null, shortDir(d.dir)), " with " + d.sessions.length + " sessions, " + busy + " busy. ");
+  }
+  if (!active.length) where.textContent = "sessions stop when their account hits its limit";
+  $("fleet").replaceChildren(...sorted.map(a => { const i = el("i", a.state); i.title = a.email + ": " + (STATE_WORD[a.state] || a.state); return i; }));
+  const n = s => sorted.filter(a => s.includes(a.state)).length;
+  const part = (cls, k, word) => { const s = el("span", cls + (k ? "" : " zero")); s.append(el("b", null, String(k)), word); return s; };
+  $("tally").replaceChildren(part("serve", n(["active", "available"]), "can serve now"), part("lim", n(["limited"]), "limited"), part("dead", n(["failed"]), "failed"));
+  let best = null;
+  for (const a of sorted) {
+    if (a.state === "failed") continue;
+    for (const l of a.limits || []) {
+      if (l.resets_at != null && l.resets_at > v.now && (!best || l.resets_at < best.t)) best = {t: l.resets_at, a, kind: l.kind};
+    }
+  }
+  const next = $("next"); next.replaceChildren();
+  if (best) {
+    const label = KINDS.find(k => k[0] === best.kind), b = el("b", null, local(best.a.email)[0] + "@");
+    next.append("next reset: ", b, " " + (label ? label[1] : best.kind) + " ", until(el("span"), best.t, "in ", "now"));
+  }
+}
+let first = true;
+function render(v) {
+  offset = v.now - Date.now() / 1000;
+  const sorted = [...v.accounts].sort((x, y) => (ORDER[x.state] ?? 9) - (ORDER[y.state] ?? 9));
+  const grid = $("grid"), seen = new Set();
+  for (const a of sorted) {
+    const c = card(a.email); seen.add(a.email);
+    c.root.className = "card " + a.state;
+    grid.append(c.root);
+  }
+  for (const [email, c] of cards) if (!seen.has(email)) { c.root.remove(); cards.delete(email); }
+  if (first) { void grid.offsetWidth; first = false; }
+  for (const a of sorted) {
+    const c = cards.get(a.email);
+    fillHead(c, a);
+    c.meters.hidden = a.limits == null;
+    for (const [kind] of KINDS) meter(c.rows[kind], (a.limits || []).find(l => l.kind === kind));
+    fillState(c, a, v.dirs);
+    fillFoot(c, a);
+  }
+  header(v, sorted);
+  const st = $("status"); st.className = "";
+  st.textContent = "updated " + new Date(v.now * 1000).toLocaleTimeString() + ", refreshes every 5 s";
+  document.body.classList.remove("offline");
+  tick();
+}
+function tick() {
+  const t = now();
+  for (const e of document.querySelectorAll("[data-until]")) {
+    const left = Number(e.dataset.until) - t;
+    e.textContent = left > 0 ? e.dataset.pre + dur(left) : e.dataset.done;
+  }
+  for (const e of document.querySelectorAll("[data-since]")) {
+    const s = t - Number(e.dataset.since);
+    e.textContent = e.dataset.pre + ago(s);
+    if (e.dataset.stale) e.classList.toggle("stale", s > Number(e.dataset.stale));
+  }
 }
 async function load() {
-  try { const r = await fetch("/api/accounts", {cache: "no-store"}); if (!r.ok) throw new Error("HTTP " + r.status); render(await r.json()); }
-  catch (e) { document.getElementById("status").textContent = "the watcher did not answer: " + e.message; }
+  try {
+    const r = await fetch("/api/accounts", {cache: "no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+  } catch (e) {
+    const st = $("status"); st.className = "err";
+    st.textContent = "the watcher did not answer: " + e.message;
+    document.body.classList.add("offline");
+  }
 }
-load(); setInterval(load, 5000);
+load(); setInterval(load, 5000); setInterval(tick, 1000);
 </script></body></html>
 """
 
