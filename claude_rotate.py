@@ -375,11 +375,21 @@ def live_account(cd: str) -> Optional[dict]:
     return (read_json(account_path(cd), {}) or {}).get("oauthAccount")
 
 
-def write_live_account(cd: str, account: dict) -> None:
-    """Replace only oauthAccount in .claude.json, atomically."""
+def move_key(account: dict) -> str:
+    """Claude Code's name for an account's login in approvedAccountMoves: login:<accountUuid>:<organizationUuid>."""
+    return f"login:{account['accountUuid']}:{account['organizationUuid']}"
+
+
+def write_live_account(ctx: "Ctx", cd: str, account: dict) -> None:
+    """Replace oauthAccount in .claude.json and approve in approvedAccountMoves every move between enrolled accounts, in
+    one atomic write, so a session started on one account goes on after a switch without Claude Code's "This session
+    belongs to another account" dialog. Every other key is kept."""
     path = account_path(cd)
     data = read_json(path, {}) or {}
     data["oauthAccount"] = account
+    logins = [move_key(s["oauthAccount"]) for s in list_slots(ctx)]
+    data["approvedAccountMoves"] = {**data.get("approvedAccountMoves", {}),
+                                    **{f"{a}>{b}": True for a in logins for b in logins if a != b}}
     atomic_write_json(path, data)
 
 
@@ -438,7 +448,7 @@ def switch(ctx: Ctx, cd: str, target: str, reason: str = "use") -> None:
             ps["claudeAiOauth"] = live
             save_slot(ctx, ps)
         write_live_oauth(cd, slot["claudeAiOauth"])
-        write_live_account(cd, slot["oauthAccount"])
+        write_live_account(ctx, cd, slot["oauthAccount"])
         st = load_state(ctx)
         st["guards"][cd] = {"target": target, "prev": prev, "until": ctx.now() + GUARD_SECONDS}
         st["switched_at"][cd] = ctx.now()
@@ -1342,7 +1352,7 @@ class Rotator:
             if not slot:
                 return
             if g and current_email(cd) != expected:
-                write_live_account(cd, slot["oauthAccount"])
+                write_live_account(ctx, cd, slot["oauthAccount"])
                 ctx.log("guard_account_restored", config_dir=cd, target=expected)
             live = live_oauth(cd)
             if not usable_oauth(live) or live == slot["claudeAiOauth"]:

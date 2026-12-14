@@ -58,20 +58,24 @@ LIMIT_ERROR = {"type": "assistant", "isApiErrorMessage": True, "apiError": cr.LI
 REPLY = {"type": "assistant", "message": {"role": "assistant", "content": "done", "stop_reason": "end_turn"}}
 
 
+def account(tag: str) -> dict:
+    return {"emailAddress": f"{tag}@x.com", "accountUuid": f"uuid-{tag}", "organizationUuid": "org-1"}
+
+
 @pytest.fixture
 def world(tmp_path):
     root, cd = tmp_path / "rc", tmp_path / "cd"
     (cd / "projects" / "p").mkdir(parents=True)
     (cd / "sessions").mkdir()
     (cd / ".credentials.json").write_text(json.dumps({"claudeAiOauth": oauth("a")}))
-    (cd / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "a@x.com"}}))
+    (cd / ".claude.json").write_text(json.dumps({"oauthAccount": account("a")}))
     panes = Panes()
     procs = [cr.Proc(1, str(cd), "%1", None), cr.Proc(2, str(cd), "%2", None)]
     ctx = cr.Ctx(root=root, now=lambda: NOW, sleep=lambda s: None, list_procs=lambda: procs, tmux_send=panes.send,
                  tmux_capture=panes.capture, out=io.StringIO(), token_email=lambda tok: None,
                  claude_login=lambda d, e: None, usage_reset=lambda tok: NOW + 3600, refresh_oauth=lambda o, ms: o)
     for email, tag in (("a@x.com", "a"), ("b@x.com", "b")):
-        cr.save_slot(ctx, {"email": email, "claudeAiOauth": oauth(tag), "oauthAccount": {"emailAddress": email}})
+        cr.save_slot(ctx, {"email": email, "claudeAiOauth": oauth(tag), "oauthAccount": account(tag)})
     cr.save_config(ctx, {"config_dirs": [str(cd)], "order": ["a@x.com", "b@x.com"]})
     return ctx, cd, panes
 
