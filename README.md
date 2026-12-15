@@ -117,7 +117,7 @@ A session is stopped by the limit when its last turn is the usage-limit error, o
 
 > Account rotated (claude-rotate). The rotation is not a new task and needs no status report. If this session published artifacts, republish each from its local file so it lives on the current account and give me the new links; if it published none, say nothing about artifacts. Then resume the work you were doing when the usage limit stopped you; that limit no longer applies. If no work was in progress (it was finished, or it waits for my answer), reply in one line naming what it waits for, and never call it finished while something waits for me.
 
-It waits while the input box is not empty (a draft or a dialog) and, with Remote Control on, until the session has a new bridge (see below). Each limit hit is told once: if the text does not submit (`type_failed`), it is typed again on the next tick.
+It waits while the input box is not empty (a draft or a dialog) and, with Remote Control on, until the session has a new bridge (see below) or, a minute after the third `/remote-control` brought none, without one. Each limit hit is told once: if the text does not submit (`type_failed`), it is typed again on the next tick.
 
 Nothing is compacted. A session that was working at the switch but was not stopped by the limit is not told to continue.
 
@@ -154,7 +154,7 @@ Five seconds later each typed session is checked for a dialog:
 
 **Session names.** The command carries the session's title, so the remote session keeps the same name. That is the name you gave it (`/rename`, `--name`), else the latest title Claude Code generated (its `ai-title` entry). The name Claude Code derives from the directory (for example `myproject-81`) is never used. Titles are cleaned: control characters removed, whitespace collapsed, cut to 80 characters.
 
-**Background sessions.** A session sent to the background (`/bg`, `claude --bg`) runs in the Claude Code daemon with no terminal of its own. The daemon keeps its bridge in `<config-dir>/jobs/<id>/state.json`. When that bridge is missing or `bridgeOwnerAccountUuid` is another account, claude-rotate types `/remote-control <name>` into the `claude agents` view that has the session open. It finds the view by the session name on the separator line above the input box (`rc_reconnected_bg`). A background session not open in any agent view can't be reached.
+**Background sessions.** A session sent to the background (`/bg`, `claude --bg`) runs in the Claude Code daemon with no terminal of its own. The daemon keeps its bridge in `<config-dir>/jobs/<id>/state.json`. When that bridge is missing or `bridgeOwnerAccountUuid` is another account, claude-rotate types `/remote-control <name>` into the `claude agents` view that has the session open. It finds the view by the session name on the separator line above the input box (`rc_reconnected_bg`). A background session not open in any agent view can't be reached. It gets at most three sends per account switch, like any other session.
 
 **Order with wake.** With Remote Control on, wake waits for each session's new bridge, so the continue is the first thing the new remote session shows. The registry still shows the old bridge for a few seconds after the switch; that one doesn't count.
 

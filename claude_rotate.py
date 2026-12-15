@@ -1020,9 +1020,34 @@ class Rotator:
         return False
 
     def rc_ready(self, cd: str, pid: int, info: dict) -> bool:
-        """Whether a session can be asked to write something for its remote viewer: Remote Control is off for cd, or its
-        bridge is up and is not the one it had when cd last switched, which dies a few seconds after the switch."""
-        return not rc_wanted(cd) or bool(info.get("bridgeSessionId")) and info["bridgeSessionId"] != self.old_bridge.get(pid)
+        """Whether a session can be asked to write something for its remote viewer: Remote Control is off for cd, its
+        bridge is up and is not the one it had when cd last switched (which dies a few seconds after the switch), or no
+        bridge is coming: reconnect sent its last /remote-control for this switch RC_GRACE seconds ago."""
+        if not rc_wanted(cd):
+            return True
+        if info.get("bridgeSessionId"):
+            return info["bridgeSessionId"] != self.old_bridge.get(pid)
+        spent = self.rc_tries.get(pid) == (load_state(self.ctx)["switched_at"].get(cd, 0), RC_TRIES_MAX)
+        return spent and self.ctx.now() - self.rc_sent[pid] >= RC_GRACE
+
+    def rc_due(self, key, switched: float) -> Optional[int]:
+        """Sends of /remote-control made to key (a session's pid or a background job's id) since its config dir switched
+        at `switched`, when one more is due; None when its RC_TRIES_MAX sends are spent or the wait since the last one
+        (RC_RETRY, then double) is not over."""
+        at, tries = self.rc_tries.get(key, (switched, 0))
+        tries = tries if at == switched else 0
+        last = self.rc_sent.get(key)
+        if tries >= RC_TRIES_MAX or last and self.ctx.now() - last < RC_RETRY * 2 ** max(tries - 1, 0):
+            return None
+        return tries
+
+    def rc_count(self, cd: str, key, pane: str, switched: float, tries: int) -> None:
+        """Record one more /remote-control sent to key through pane, after `tries` earlier ones since cd switched at
+        `switched`; the last one allowed is logged (rc_last_try)."""
+        self.rc_sent[key] = self.ctx.now()
+        self.rc_tries[key] = (switched, tries + 1)
+        if tries + 1 == RC_TRIES_MAX:
+            self.ctx.log("rc_last_try", config_dir=cd, pane=pane)
 
     def baseline(self, cd: str) -> None:
         """Skip everything already in the transcripts of cd."""
@@ -1175,9 +1200,8 @@ class Rotator:
                 continue
             if self.hand_off and transcript_path(cd, info.get("sessionId")) in self.hand_off:
                 continue
-            last, (at, tries) = self.rc_sent.get(p.pid), self.rc_tries.get(p.pid, (switched, 0))
-            tries = tries if at == switched else 0
-            if tries >= RC_TRIES_MAX or last and ctx.now() - last < RC_RETRY * 2 ** max(tries - 1, 0):
+            last, tries = self.rc_sent.get(p.pid), self.rc_due(p.pid, switched)
+            if tries is None:
                 continue
             screen = ctx.tmux_capture(p)
             if not self.box_free(p, screen, status):
@@ -1189,10 +1213,7 @@ class Rotator:
             if status in PROMPT_FREE:
                 escape.add(p.pane)
             self.type_line(p, rc_command(cd, info))
-            self.rc_sent[p.pid] = ctx.now()
-            self.rc_tries[p.pid] = (switched, tries + 1)
-            if tries + 1 == RC_TRIES_MAX:
-                ctx.log("rc_last_try", config_dir=cd, pane=p.pane)
+            self.rc_count(cd, p.pid, p.pane, switched, tries)
             sent.append(p.pane)
         if sent:
             ctx.sleep(5)
@@ -1217,15 +1238,21 @@ class Rotator:
 
         A background session has no pane of its own; the daemon keeps its bridge in its job state. The command
         registers a new bridge under the current account at once, busy or not, so no Escape is sent. A session not
-        open in any agent view can't be reached. Returns the panes typed into.
+        open in any agent view can't be reached. A session gets at most RC_TRIES_MAX sends per switch of cd, as in
+        reconnect. Returns the panes typed into.
         """
         ctx, sent = self.ctx, []
         account = (live_account(cd) or {}).get("accountUuid")
-        if not rc_wanted(cd) or not account or ctx.now() - load_state(ctx)["switched_at"].get(cd, 0) < RC_SETTLE:
+        switched = load_state(ctx)["switched_at"].get(cd, 0)
+        if not rc_wanted(cd) or not account or ctx.now() - switched < RC_SETTLE:
             return sent
         procs = [p for p in ctx.list_procs() if os.path.normpath(p.config_dir) == os.path.normpath(cd)]
-        due = {j["name"]: j for j in bg_jobs(cd, {p.pid for p in procs})
+        jobs = bg_jobs(cd, {p.pid for p in procs})
+        due = {j["name"]: j for j in jobs
                if j.get("name") and (not j.get("bridgeSessionId") or j.get("bridgeOwnerAccountUuid") != account)}
+        for j in jobs:
+            if due.get(j.get("name")) is not j:
+                self.rc_tries.pop(j["jobId"], None)
         for p in procs:
             if not due or not p.pane or p.pane in sent or session_info(cd, p.pid):
                 continue
@@ -1233,12 +1260,12 @@ class Rotator:
             job = due.get(viewed_session(screen))
             if not job or not prompt_empty(screen):
                 continue
-            last = self.rc_sent.get(job["jobId"])
-            if last and ctx.now() - last < RC_RETRY:
+            tries = self.rc_due(job["jobId"], switched)
+            if tries is None:
                 continue
             title = clean_title(job["name"])
             self.type_line(p, f"{RC_TEXT} {title}" if title else RC_TEXT)
-            self.rc_sent[job["jobId"]] = ctx.now()
+            self.rc_count(cd, job["jobId"], p.pane, switched, tries)
             sent.append(p.pane)
             del due[job["name"]]
         if sent:
