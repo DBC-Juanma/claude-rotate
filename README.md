@@ -131,14 +131,14 @@ A switch changes the claude.ai account, so Claude Code drops every session's Rem
 
 **Settle time.** For about 10 seconds after a switch, `/remote-control` only opens a "Remote Control isn't connected" dialog. So none of the Remote Control steps send anything in the first 20 seconds.
 
-**Dismiss dialogs.** A Remote Control dialog ("Esc to continue") still open on the next tick is closed with Escape (`rc_dialog_closed`, with `dialogs=connected` or `not-connected`).
+**Dismiss dialogs.** A Remote Control dialog ("Esc to continue", or "esc to close" since Claude Code 2.1.345) still open on the next tick is closed with Escape (`rc_dialog_closed`, with `dialogs=connected` or `not-connected`).
 
 **Disconnect bridges owned by the old account.** Some Claude Code versions keep their bridge across the switch, so the session stays listed under the old account. Each `bridge-session` entry in the transcript names the account that registered it (`ownerAccountUuid`). When a free session's bridge belongs to another account than the config dir's, claude-rotate types `/remote-control`, moves the menu cursor up to "Disconnect this session" and presses Enter (`rc_stale_disconnected`). If the option doesn't show, it closes the menu (`rc_disconnect_failed`). A bridge whose owner no entry names is read again every 5 minutes. Until then, a bridge the session already had when claude-rotate switched counts as the old account's and gets one disconnect try.
 
 **Reconnect.** `/remote-control <title>` is typed into each interactive session with no bridge, when:
 
 - its status is `idle`, `shell` or `busy` (a session waiting on a permission prompt is skipped);
-- its input box is empty (your draft is never touched);
+- its input box holds nothing you typed (a draft is never sent or cleared; in an Orca terminal it gets one space and one Backspace, once, to tell it from a prompt suggestion);
 - its bridge has been missing for 60 seconds in a row. Claude Code leaves `bridgeSessionId` out of `sessions/<pid>.json` while it brings a bridge up, and typing the command then only opens a dialog.
 
 A busy session connects at once and keeps working. It gets no Escape, which would interrupt its turn. The log says `rc_reconnected`.
@@ -146,7 +146,7 @@ A busy session connects at once and keeps working. It gets no Escape, which woul
 Five seconds later each typed session is checked for a dialog:
 
 - `rc_already_on dialog=connected`: the session is already connected. It is not typed into again until its bridge shows in the registry.
-- `rc_already_on dialog=not-connected`, or no bridge yet: retried after 30 seconds, then twice as long each time, up to 30 minutes.
+- `rc_already_on dialog=not-connected`, or no bridge yet: retried after 30 seconds, then after 60 more. A session gets at most three sends per account switch: after the third (`rc_last_try`) it is left alone until the next switch.
 
 **Hand disconnects.** If you choose "Disconnect this session" yourself, Claude Code writes "Remote Control disconnected." to the transcript. claude-rotate logs `rc_disconnected_by_hand` and leaves that session alone until it has a bridge again. Its own disconnects don't count. A disconnect made while the watcher was stopped is not seen.
 
@@ -164,9 +164,10 @@ claude-rotate finds sessions with `pgrep -x claude`. It reads each process's env
 
 - `CLAUDE_CONFIG_DIR` (default `~/.claude`) says which config dir the session belongs to.
 - `TMUX_PANE` (and the socket from `TMUX`): the session is in **tmux**. It types with `tmux send-keys` and reads the screen with `tmux capture-pane -p -e`. This wins if both are set.
-- `ORCA_TERMINAL_HANDLE` **and** `ORCA_CLI_COMMAND`: the session runs natively in an **Orca** terminal. It types with `orca terminal send --text` and reads with `orca terminal read --screen`, using the CLI the variable names. Orca returns the input box separately as `draft`. claude-rotate puts it back on the boxed `❯` line (the last `❯` line right under a `─` border), so draft checks work as in tmux. Menu `❯` cursor lines are left alone. These sessions show as `pane=orca:<handle>` in the log.
+- `ORCA_TERMINAL_HANDLE` **and** `ORCA_CLI_COMMAND`: the session runs natively in an **Orca** terminal. It types with `orca terminal send --text` and reads with `orca terminal read --screen`, using the CLI the variable names. Orca returns the input box separately as `draft`. claude-rotate puts it back on the boxed `❯` line (the last `❯` line right under a `─` border), so draft checks work as in tmux. Menu `❯` cursor lines are left alone. Orca also returns Claude Code's grey prompt suggestion as `draft`, with nothing to tell it from text you typed. So when an idle Orca session has shown the same box text for 10 seconds, claude-rotate types one space: a suggestion gives way to it and the box reads empty, a draft stays. A Backspace takes the space out again. A box that reads empty is typed into; a draft is logged once (`draft_kept`) and left alone until its text changes. Text that changed in the last 10 seconds gets no key, since you may be typing. These sessions show as `pane=orca:<handle>` in the log.
+- A `claude` started under the `claude` that holds a pane (a `claude -p` the session runs) inherits these variables but has no terminal of its own. It is not typed into: the keys would reach the outer session.
 
-All typing goes into an empty input box only:
+All typing goes into an input box that holds nothing you typed:
 
 1. Type the text. No Escape first: it doesn't clear the box, the terminal can merge it with the first letter into an Alt key, and it would interrupt a busy session.
 2. Press Enter once the text shows in the box (polled every 0.5 seconds for up to 3 seconds).
@@ -400,7 +401,7 @@ All events are listed under [Log events](#log-events).
 
 - It waits for 20 seconds after the switch, then for the bridge to be missing 60 seconds in a row.
 - It is skipped while its input box holds a draft, and while it waits on a permission prompt or another non-idle status. Busy sessions are reconnected.
-- After `rc_already_on`, it waits for the bridge to show in the registry. Retries back off up to 30 minutes.
+- After `rc_already_on`, it waits for the bridge to show in the registry. It is sent `/remote-control` at most three times per account switch.
 - You disconnected it by hand (`rc_disconnected_by_hand`). Run `/remote-control` yourself.
 - It isn't in tmux or Orca, or it is a background session not open in any `claude agents` view.
 - `remoteControlAtStartup` isn't set in that config dir's `settings.json`.
@@ -466,7 +467,7 @@ Files claude-rotate reads or writes in each config dir:
 | Idle-account renewal | every 6 h, 180 s timeout |
 | Remote Control settle after a switch | 20 s |
 | Bridge missing before reconnecting | 60 s |
-| Reconnect retry | 30 s, doubling up to 30 min |
+| Reconnect retry | 30 s, then 60 s; at most 3 sends per switch |
 | Re-read an unknown bridge owner | 5 min |
 | `claude --resume` restart cooldown per pane | 30 min |
 | Orca CLI call timeout | 20 s |
@@ -502,6 +503,8 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 | `rc_disconnected_by_hand` | you disconnected Remote Control yourself; the session is left alone |
 | `rc_restarted` / `rc_restart_failed` | a session was restarted with `claude --resume` / didn't exit |
 | `type_failed` | typed text didn't submit; the input box was cleared |
+| `rc_last_try` | third `/remote-control` since the switch sent to a session whose bridge still doesn't show; no more until the next switch |
+| `draft_kept` | an Orca session's box holds text you typed, not a suggestion; nothing is typed there until it changes |
 | `pending_restored` | the watcher started and took back what the previous one still owed |
 | `limit_reset_known` | an account held for the 5 hour fallback got its real reset time |
 
@@ -513,7 +516,7 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 - **Background sessions need an agent view open.**
 - **The generated title can be old.** A session you never named shows the title Claude Code generated, which can stay from an earlier topic. Use `/rename` to control it.
 - **A failed account waits 6 hours** before it is tried again, even if the cause went away sooner. `claude-rotate check` tries every account now.
-- **It depends on Claude Code's file formats.** Detection reads `apiError`, `error` and `quotaLimits.resetsAt`; Remote Control reads `sessions/<pid>.json`, `jobs/<id>/state.json` and screen text such as "Esc to continue" and "Disconnect this session". If an update renames them, that part stops until the code is updated.
+- **It depends on Claude Code's file formats.** Detection reads `apiError`, `error` and `quotaLimits.resetsAt`; Remote Control reads `sessions/<pid>.json`, `jobs/<id>/state.json` and screen text such as "esc to close" and "Disconnect this session". If an update renames them, that part stops until the code is updated.
 - **Detection isn't instant.** It polls every 15 seconds.
 - **Renewal uses a bit of quota:** one tiny `claude -p` prompt per idle account every 6 hours.
 - **Environment variables win.** Sessions started with `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` ignore the credentials file, so rotation does nothing for them.

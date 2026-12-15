@@ -47,6 +47,8 @@ CONTINUE_TEXT = ("Account rotated (claude-rotate). The rotation is not a new tas
 NAMED = ("user", "auto")
 POLL = 0.5
 TYPE_POLLS = 6
+PROBE_POLLS = 3
+DRAFT_SETTLE = 10
 ENTER_TRIES = 4
 CLEAR_KEYS = ["C-u", "BSpace"] * (ENTER_TRIES + 2) + ["C-u"]
 TITLE_MAX = 80
@@ -62,11 +64,11 @@ ORCA_KEYS = {"Enter": "\r", "Escape": "\x1b", "Up": "\x1b[A", "Down": "\x1b[B", 
 SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 DIM_RE = re.compile(r"\x1b\[2m.*?(?=\x1b\[(?:0|22)?m|$)")
 RC_BROKEN = ("requires a claude.ai subscription", "Unknown command: /remote-control")
-RC_DIALOG = (("This session is available in the Claude mobile app", "Remote Control isn't connected"), "Esc to continue")
+RC_DIALOG = (("This session is available in the Claude mobile app", "Remote Control isn't connected"), ("Esc to continue", "esc to close"))
 RC_SETTLE = 20
 RC_DISCONNECT = "Disconnect this session"
 RC_GRACE = 60
-RC_BACKOFF_MAX = 1800
+RC_TRIES_MAX = 3
 RC_DIALOG_WATCH = 120
 OWNER_RECHECK = 300
 HAND_DISCONNECT = b"<local-command-stdout>Remote Control disconnected.</local-command-stdout>"
@@ -97,8 +99,31 @@ class Proc(NamedTuple):
     orca_cli: Optional[str] = None
 
 
+def ancestors(pid: int) -> list:
+    """Pids of pid's parent, its parent and so on up to init, nearest first; a process that is gone ends the list."""
+    out = []
+    while pid > 1:
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except OSError:
+            break
+        out.append(pid)
+    return out
+
+
+def outer_panes(procs: list, ancestors: Callable = ancestors) -> list:
+    """procs, with the pane taken from each claude started under another claude of the same pane.
+
+    A `claude -p` that a session runs inherits its terminal's variables, so it looks like a second session in that
+    pane. It has no terminal: keys sent there reach the outer session.
+    """
+    panes = {p.pid: p.pane for p in procs}
+    return [p._replace(pane=None) if p.pane and any(panes.get(a) == p.pane for a in ancestors(p.pid)) else p for p in procs]
+
+
 def real_list_procs() -> list:
-    """Return every running `claude` process as Proc; pane is its tmux pane, else `orca:<handle>` of its Orca terminal."""
+    """Return every running `claude` process as Proc; pane is its tmux pane, else `orca:<handle>` of its Orca terminal,
+    and None for a claude started under the claude that holds the pane."""
     out = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True).stdout.split()
     procs = []
     for pid in out:
@@ -116,7 +141,7 @@ def real_list_procs() -> list:
             procs.append(Proc(int(pid), os.path.normpath(cd), pane, None, env["ORCA_CLI_COMMAND"]))
         else:
             procs.append(Proc(int(pid), os.path.normpath(cd), None, None))
-    return procs
+    return outer_panes(procs)
 
 
 def _orca(proc: Proc, *args) -> dict:
@@ -703,8 +728,24 @@ def prompt_empty(screen: str) -> bool:
     return bool(prompts) and prompts[-1] == "❯"
 
 
+def box_text(screen: str) -> Optional[str]:
+    """Text in the input box of a captured Claude Code screen: from its last ❯ line, when a ─ border runs right above
+    it, down to the border below. None when the last ❯ line is not the box (a menu's cursor line)."""
+    lines = plain(screen).replace("\xa0", " ").splitlines()
+    starts = [i for i, ln in enumerate(lines) if ln.strip().startswith("❯")]
+    if not starts or not starts[-1] or not lines[starts[-1] - 1].strip().startswith("─"):
+        return None
+    box = []
+    for ln in lines[starts[-1]:]:
+        if ln.strip().startswith("─"):
+            break
+        box.append(ln.strip())
+    return "\n".join(box).removeprefix("❯").strip()
+
+
 def rc_dialog_open(screen: str) -> bool:
-    """Whether a captured screen ends in a Remote Control dialog waiting on "Esc to continue"."""
+    """Whether a captured screen ends in a Remote Control dialog waiting on Escape: "Esc to continue", or "esc to close"
+    since Claude Code 2.1.345."""
     lines = [ln.strip() for ln in plain(screen).splitlines() if ln.strip()]
     return bool(lines) and lines[-1].endswith(RC_DIALOG[1]) and any(m in ln for ln in lines[-10:] for m in RC_DIALOG[0])
 
@@ -870,8 +911,9 @@ class Rotator:
         self.owners: dict = {}
         self.owner_checked: dict = {}
         self.rc_gone_since: dict = {}
-        self.rc_connected: set = set()
+        self.rc_connected: dict = {}
         self.rc_tries: dict = {}
+        self.boxes: dict = {}
         self.stale_tried: set = set()
         self.hand_off: set = set()
         self.own_disconnects: set = set()
@@ -936,6 +978,45 @@ class Rotator:
             self.ctx.sleep(POLL)
             if input_holds(self.ctx.tmux_capture(p), text) == holds:
                 return True
+        return False
+
+    def box_free(self, p: Proc, screen: str, status: Optional[str]) -> bool:
+        """Whether the input box on p's captured screen holds nothing its user typed.
+
+        Orca hands back Claude Code's grey prompt suggestion as the box's text, with nothing to tell it from a draft.
+        So an idle Orca session whose box text has not changed for DRAFT_SETTLE seconds gets one space: a suggestion
+        gives way to it and the box reads empty, a draft stays. A Backspace takes the space out again. Text that
+        changed less than DRAFT_SETTLE seconds ago gets no key (its user may be typing), and text found to be a draft
+        is not tried again. A screen that can't be read after the space settles nothing: the box is looked at again.
+        """
+        ctx = self.ctx
+        if prompt_empty(screen):
+            self.boxes.pop(p.pane, None)
+            return True
+        text = box_text(screen)
+        if not p.orca_cli or status != "idle" or not text:
+            return False
+        if self.boxes.get(p.pane, (None,))[0] != text:
+            self.boxes[p.pane] = (text, ctx.now(), False)
+            return False
+        _, since, typed = self.boxes[p.pane]
+        if typed or ctx.now() - since < DRAFT_SETTLE:
+            return False
+        ctx.tmux_send(p, [" "], literal=True)
+        after = ""
+        for _ in range(PROBE_POLLS):
+            ctx.sleep(POLL)
+            after = ctx.tmux_capture(p)
+            if prompt_empty(after):
+                break
+        ctx.tmux_send(p, ["BSpace"])
+        if prompt_empty(after):
+            return True
+        if box_text(after) == text:
+            self.boxes[p.pane] = (text, since, True)
+            ctx.log("draft_kept", pane=p.pane)
+        else:
+            del self.boxes[p.pane]
         return False
 
     def rc_ready(self, cd: str, pid: int, info: dict) -> bool:
@@ -1039,7 +1120,8 @@ class Rotator:
             grace = NOTE_GRACE if hit.note else INFLIGHT_GRACE
             if not (hit.ts is not None and hit.ts <= switched + grace or hit.resets and hit.resets <= ctx.now()):
                 continue
-            if not self.rc_ready(cd, p.pid, session_info(cd, p.pid)) or not prompt_empty(ctx.tmux_capture(p)):
+            info = session_info(cd, p.pid)
+            if not self.rc_ready(cd, p.pid, info) or not self.box_free(p, ctx.tmux_capture(p), info.get("status")):
                 continue
             if not self.type_line(p, CONTINUE_TEXT):
                 continue
@@ -1064,14 +1146,16 @@ class Rotator:
         Claude Code leaves bridgeSessionId out of sessions/<pid>.json while it brings a bridge up or reattaches it (at
         startup, on its own reconnects), so a session is typed into only once its bridge has been missing for RC_GRACE
         seconds in a row. A session whose /remote-control answered with the dialog of a connected session is not typed
-        into again until its bridge shows up in the registry. A session whose user disconnected Remote Control by hand
-        is left alone until it has a bridge again. Each further send to a session whose bridge still does not show up
-        waits twice as long as the one before (RC_RETRY, then doubling up to RC_BACKOFF_MAX).
+        into again until its bridge shows up in the registry or cd switches. A session whose user disconnected Remote Control by hand
+        is left alone until it has a bridge again. A session whose bridge still does not show up is sent the command
+        at most RC_TRIES_MAX times per switch of cd, each send waiting twice as long as the one before (RC_RETRY, then
+        double); after the last one (`rc_last_try`) it is left alone until cd switches again.
         """
         ctx, sent, escape = self.ctx, [], set()
         if not rc_wanted(cd):
             return sent
-        settling = ctx.now() - load_state(ctx)["switched_at"].get(cd, 0) < RC_SETTLE
+        switched = load_state(ctx)["switched_at"].get(cd, 0)
+        settling = ctx.now() - switched < RC_SETTLE
         for p in ctx.list_procs():
             if os.path.normpath(p.config_dir) != os.path.normpath(cd) or not p.pane or p.pane in sent:
                 continue
@@ -1082,20 +1166,21 @@ class Rotator:
             if info.get("bridgeSessionId"):
                 self.rc_gone_since.pop(p.pid, None)
                 self.rc_tries.pop(p.pid, None)
-                self.rc_connected.discard(p.pid)
+                self.rc_connected.pop(p.pid, None)
                 if self.hand_off:
                     self.hand_off.discard(transcript_path(cd, info.get("sessionId")))
                 continue
             gone = self.rc_gone_since.setdefault(p.pid, ctx.now())
-            if settling or status not in RC_ANYTIME or ctx.now() - gone < RC_GRACE or p.pid in self.rc_connected:
+            if settling or status not in RC_ANYTIME or ctx.now() - gone < RC_GRACE or self.rc_connected.get(p.pid) == switched:
                 continue
             if self.hand_off and transcript_path(cd, info.get("sessionId")) in self.hand_off:
                 continue
-            last, tries = self.rc_sent.get(p.pid), self.rc_tries.get(p.pid, 0)
-            if last and ctx.now() - last < min(RC_RETRY * 2 ** max(tries - 1, 0), RC_BACKOFF_MAX):
+            last, (at, tries) = self.rc_sent.get(p.pid), self.rc_tries.get(p.pid, (switched, 0))
+            tries = tries if at == switched else 0
+            if tries >= RC_TRIES_MAX or last and ctx.now() - last < RC_RETRY * 2 ** max(tries - 1, 0):
                 continue
             screen = ctx.tmux_capture(p)
-            if not prompt_empty(screen):
+            if not self.box_free(p, screen, status):
                 continue
             if last and status in PROMPT_FREE and ctx.now() - self.rc_restarted.get(p.pane, 0) >= RESTART_COOLDOWN and parent_is_shell(p.pid) \
                     and any(m in plain(screen) for m in RC_BROKEN):
@@ -1105,7 +1190,9 @@ class Rotator:
                 escape.add(p.pane)
             self.type_line(p, rc_command(cd, info))
             self.rc_sent[p.pid] = ctx.now()
-            self.rc_tries[p.pid] = tries + 1
+            self.rc_tries[p.pid] = (switched, tries + 1)
+            if tries + 1 == RC_TRIES_MAX:
+                ctx.log("rc_last_try", config_dir=cd, pane=p.pane)
             sent.append(p.pane)
         if sent:
             ctx.sleep(5)
@@ -1117,7 +1204,7 @@ class Rotator:
                     continue
                 connected = rc_dialog_connected(screen)
                 if connected:
-                    self.rc_connected.add(p.pid)
+                    self.rc_connected[p.pid] = switched
                 ctx.log("rc_already_on", config_dir=cd, pane=p.pane, dialog="connected" if connected else "not-connected")
                 if p.pane in escape:
                     ctx.tmux_send(p, ["Escape"])
@@ -1197,7 +1284,7 @@ class Rotator:
             if info.get("kind") != "interactive" or info.get("status") not in PROMPT_FREE or not self.stale_bridge(cd, p.pid, info):
                 continue
             last = self.rc_sent.get(p.pid)
-            if last and ctx.now() - last < RC_RETRY or not prompt_empty(ctx.tmux_capture(p)):
+            if last and ctx.now() - last < RC_RETRY or not self.box_free(p, ctx.tmux_capture(p), info.get("status")):
                 continue
             self.rc_sent[p.pid] = ctx.now()
             self.stale_tried.add((p.pid, bridge_key(info["bridgeSessionId"])))
@@ -1246,7 +1333,7 @@ class Rotator:
                 continue
             connected = rc_dialog_connected(screen)
             if connected:
-                self.rc_connected.add(p.pid)
+                self.rc_connected[p.pid] = load_state(ctx)["switched_at"].get(cd, 0)
             seen.add(p.pane)
             if p.pane in self.rc_dialogs:
                 ctx.tmux_send(p, ["Escape"])
@@ -1297,7 +1384,7 @@ class Rotator:
                 continue
             info = session_info(cd, p.pid)
             self.old_bridge[p.pid] = info.get("bridgeSessionId")
-            self.rc_connected.discard(p.pid)
+            self.rc_connected.pop(p.pid, None)
             self.rc_tries.pop(p.pid, None)
         self.baseline(cd)
         self.wake(cd)
