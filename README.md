@@ -212,11 +212,13 @@ The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for
 
 ### The on-screen panel (optional)
 
-`claude_rotate_overlay.py` is a separate program that draws a small panel in a corner of the screen, above every other window, fullscreen ones included. Clicks go through it. It shows:
+`claude_rotate_overlay.py` is a separate program that draws a small panel on the screen, above every other window, fullscreen ones included. It has three sizes and can be dragged anywhere, like a picture-in-picture window.
+
+**Normal** is the size it starts in:
 
 ```
 CPU  7 RAM 79 SWP 54 GPU  1 IO  0
-───────── 5h ──────── semana ─────
+───────── 5h ──────── semana  ▢ ▁
 ● social  46% 03:09   56% sá 23:59
 ○ juanma   0% –      100% 01:59
 ○ pm     100% 01:39   27% sá 12:59
@@ -228,9 +230,40 @@ CPU  7 RAM 79 SWP 54 GPU  1 IO  0
 - one row per account that is not failed, in rotation order: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is blue on the account that is serving, green on a free one, a grey ring on a limited one and red on a serving one that is limited;
 - `×` names the failed accounts, and `SIN CUENTA hasta HH:MM` appears when every account is limited.
 
-Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds, and the panel says `claude-rotate no responde` while that does not answer.
+**Expanded** shows much more, in four blocks:
 
-It needs the system Python with PyQt5 (`python3-pyqt5`), an NVIDIA GPU with `nvidia-smi`, and an X display: on a Wayland desktop it runs through XWayland, whose override-redirect windows are what stay on top (checked on COSMIC 1.0). For that reason it does not know where the desktop's own panels are: `--corner` (`bottom-right`, `bottom-left`, `top-right`, `top-left`) and `--margin X Y` (default `16 72`) place it.
+```
+── máquina ───────────────────────────────────────────────── ▫ ▁
+CPU   17%  67°C  carga 10.8 11.1 13.3
+RAM   88%  26.8 / 30.5 GB  espera 0.3%
+SWP   59%  16.5 / 28.0 GB
+GPU    0%  41°C  3.1 / 16.0 GB
+IO     0%  lee 1.2 MB/s  escribe 14.0 MB/s
+── por CPU ──────────────────────── por RAM ────────────────────
+claude ×17               12.0%    claude ×17              14.2 GB
+node ×9                   4.0%    chrome ×31               6.1 GB
+── cuentas ─ 5h ──────── semana ──────── modelo ─ token ─ leída ─
+● social    46% 03:09   56% sá 23:59   31%    12:40   3 min
+○ pm       100% 01:39   27% sá 12:59    5%    14:02  22 min
+× amv      HTTP 403 oauth_not_allowed_for_organiz…  reint. 10:36
+── sesiones ────────────────────────────────────────────────────
+? a session that waits for you
+● a session that is working
+· 7 en reposo · 5 otras
+```
+
+- the machine: each percent of the normal row, then the CPU's temperature (the hwmon chip `k10temp`, `coretemp` or `zenpower`) and the load averages, RAM and swap in GB and the memory stall (`espera`), the GPU's temperature and memory, and what the disks read and write;
+- the four groups of same-named processes that use most CPU and the four that hold most RAM. CPU is the percent of the whole machine, on the same scale as the CPU number; RAM is the sum of the group's resident memory, which counts shared pages once per process. Processes are read only while the panel is expanded, and the CPU list shows `…` until the second reading;
+- the accounts: the normal columns, then the weekly use of the model (`weekly_scoped`), when the token expires and how long ago the account was read. Every failed account has its own row with the reason and when it is tried again;
+- the sessions: the ones waiting for you (`?`) and the ones working (`●`) by title, then how many are idle and how many are in any other state.
+
+**Collapsed** is a dot of 24 pixels that leaves the screen free. It is blue while all is well, amber or red when a number of the normal row is, and red when no account serves or the watcher does not answer.
+
+The two buttons at the right of the first separator change the size: the square toggles normal and expanded, the bar collapses. A click on the collapsed dot returns to normal. Dragging from any other point moves the panel, collapsed too; it stays where it is dropped and never leaves the screen. When the size changes, the corner of the panel nearest to the screen's edge stays in place, so it grows inwards. Size and position are kept in `overlay.json` in claude-rotate's [state directory](#configuration-and-state-files) (`--layout PATH` for another file) and survive a restart. A click on the panel is taken by the panel: it does not reach the window under it.
+
+Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds (`--url` for another address), and the panel says `claude-rotate no responde` while that does not answer.
+
+It needs the system Python with PyQt5 (`python3-pyqt5`), an NVIDIA GPU with `nvidia-smi`, and an X display: on a Wayland desktop it runs through XWayland, whose override-redirect windows are what stay on top (checked on COSMIC 1.0). For that reason it does not know where the desktop's own panels are: the first time it appears 16 pixels from the right edge and 72 from the bottom of the primary screen, and from then on where you drag it.
 
 ```bash
 install -Dm 755 claude-rotate/claude_rotate_overlay.py ~/.local/bin/claude-rotate-overlay
@@ -239,7 +272,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now claude-rotate-overlay
 ```
 
-`systemctl --user stop claude-rotate-overlay` hides it. To move it, add the flags to `ExecStart` in the unit.
+`systemctl --user stop claude-rotate-overlay` hides it.
 
 ## What you need to make it work
 
@@ -473,6 +506,7 @@ State lives in `$XDG_CONFIG_HOME/claude-rotate` (default `~/.config/claude-rotat
 | `accounts/<email>.json` | the vault: tokens (`claudeAiOauth`) and account info (`oauthAccount`) per account |
 | `state.json` | `limited` (limited-until times), `dead` (failed accounts; `by=probe` when the accounts reader failed it), `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
 | `readings.json` | the accounts reader's last reading per account: seat, limits, when read, last error, next try |
+| `overlay.json` | the [on-screen panel](#the-on-screen-panel-optional)'s size (`collapsed`, `normal`, `expanded`) and position: a screen corner and the margins from it |
 | `lock` | inter-process lock shared by the watcher and the commands |
 
 Files claude-rotate reads or writes in each config dir:
@@ -566,6 +600,7 @@ The on-screen panel, if you installed it:
 ```bash
 systemctl --user disable --now claude-rotate-overlay
 rm ~/.config/systemd/user/claude-rotate-overlay.service ~/.local/bin/claude-rotate-overlay
+rm -f ~/.config/claude-rotate/overlay.json
 ```
 
 Your config dirs stay logged in to whichever account was live at that moment.
