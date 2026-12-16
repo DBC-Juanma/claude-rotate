@@ -7,6 +7,7 @@ import ctypes
 import datetime as dt
 import fcntl
 import glob
+import hashlib
 import http.server
 import json
 import os
@@ -1655,7 +1656,18 @@ def next_read(limits: Optional[list], now: float) -> float:
 
 
 BLANK_READING = {"seat": None, "limits": None, "read_at": None, "error": None, "error_at": None, "profile_at": None,
-                 "asked_at": None, "next": 0, "retry": None, "backoff": None, "live": None}
+                 "asked_at": None, "next": 0, "retry": None, "backoff": None, "live": None, "refused_token": None}
+
+
+def token_print(token: str) -> str:
+    """A fingerprint of an access token that tells a new token from the old one and never gives the token away."""
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def current_limits(limits: Optional[list], now: float) -> Optional[list]:
+    """limits as they stand at now: a window whose reset has passed is at 0 % until it is read again."""
+    return None if limits is None else [{**x, "percent": 0} if x.get("resets_at") and x["resets_at"] <= now else x
+                                        for x in limits]
 
 
 class Prober:
@@ -1670,7 +1682,9 @@ class Prober:
 
     readings[email] (persisted in READINGS_FILE) holds the last values read (seat, limits, read_at), the last error and
     when it happened, when the profile and usage were last asked for (profile_at, asked_at), the next scheduled usage
-    read (next), the earliest next request after a failure (retry), and the config dir it is live on (live).
+    read (next), the earliest next request after a failure (retry), the config dir it is live on (live), and the
+    fingerprint of the token last refused with a 401/403 (refused_token): once the account holds another token, it is
+    read at once.
     """
 
     def __init__(self, ctx: Ctx):
@@ -1726,6 +1740,9 @@ class Prober:
         r = self.reading(email)
         switched = st["switched_at"].get(cd, 0) if cd else 0
         cached = bool(cd) and self.take_cache(email, cd, switched, now)
+        if r["refused_token"] and self.new_token(email, r["refused_token"]):
+            self.note(email, refused_token=None, retry=None, backoff=None, next=now)
+            r = self.reading(email)
         if r["retry"] and now < r["retry"]:
             return None
         if r["profile_at"] is None or now >= r["profile_at"] + PROFILE_EVERY:
@@ -1747,6 +1764,12 @@ class Prober:
         if (r["read_at"] or 0) < doc["fetched"]:
             self.note(email, limits=cache_limits(doc, r["limits"]), read_at=doc["fetched"], error=None, error_at=None)
         return True
+
+    def new_token(self, email: str, refused: str) -> bool:
+        """Whether email now holds a token other than the one whose fingerprint is refused."""
+        with self.ctx.lock():
+            token = (probe_token(self.ctx, email) or {}).get("accessToken")
+        return bool(token) and token_print(token) != refused
 
     def same_token(self, email: str, token: str) -> bool:
         return (probe_token(self.ctx, email) or {}).get("accessToken") == token
@@ -1778,7 +1801,7 @@ class Prober:
             self.note(email, seat=seat, profile_at=now, error=None, error_at=None, retry=None, backoff=None)
             return
         self.note(email, limits=limits, read_at=now, next=next_read(limits, now), error=None, error_at=None, retry=None,
-                  backoff=None, **asked)
+                  backoff=None, refused_token=None, **asked)
         self.recover(email, token)
 
     def refused(self, email: str, endpoint: str, token: str, e: urllib.error.HTTPError, now: float) -> None:
@@ -1790,7 +1813,8 @@ class Prober:
                 self.recover(email, token)
             return
         later = {"next": now + IDLE_EVERY} if endpoint == "usage" else {"retry": now + IDLE_EVERY}
-        self.note(email, error=text, error_at=now, profile_at=None, backoff=None, **asked, **later)
+        self.note(email, error=text, error_at=now, profile_at=None, backoff=None, refused_token=token_print(token), **asked,
+                  **later)
         with self.ctx.lock():
             if not is_dead(load_state(self.ctx), email) and self.same_token(email, token):
                 _mark_dead(self.ctx, email, text, by="probe")
@@ -1829,7 +1853,7 @@ def cached_title(cd: str, info: dict, cache: dict) -> Optional[str]:
 
 def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> dict:
     """What /api/accounts returns, built from named fields only (never a token): every enrolled account with its
-    state, seat, limits, token expiry, when it was last read and why the last try failed (read_note, never shown on a
+    state, seat, limits (a window whose reset has passed at 0 %), token expiry, when it was last read and why the last try failed (read_note, never shown on a
     failed account, whose reason is its failure), and every watched config dir with its account and sessions.
     Times are epoch seconds. Takes no lock."""
     cfg, st, now = load_config(ctx), load_state(ctx), ctx.now()
@@ -1850,7 +1874,7 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
             "failed": {"since": dead["since"], "reason": dead["reason"],
                        "retry": max(r.get("next") or 0, r.get("retry") or 0) if dead.get("by") == "probe"
                        else last_try(st, email) + RENEW_EVERY} if dead else None,
-            "seat": r.get("seat"), "limits": r.get("limits"), "token_expires": exp / 1000 if exp else None,
+            "seat": r.get("seat"), "limits": current_limits(r.get("limits"), now), "token_expires": exp / 1000 if exp else None,
             "read_at": r.get("read_at"), "read_note": None if dead else r.get("error")})
     procs = ctx.list_procs()
     view_dirs = []
