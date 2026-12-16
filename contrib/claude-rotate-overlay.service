@@ -1,0 +1,13 @@
+[Unit]
+Description=On-screen panel with this machine's load and the Claude accounts
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/bin/claude-rotate-overlay
+KillMode=mixed
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

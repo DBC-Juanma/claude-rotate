@@ -210,6 +210,37 @@ A reader thread reads an account only when a value can have changed, with the li
 
 The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for_organization`, an account without a seat) marks the account failed (`account_dead by=probe`), so it is skipped, and a config dir on it moves to the next account on the next tick. It is put back (`account_recovered`) once its profile shows a seat (`seat_tier` other than `unassigned`) and usage does not refuse it; a 429 on usage does not hold it back. A failure the reader did not find, such as an expired refresh token, is not cleared this way.
 
+### The on-screen panel (optional)
+
+`claude_rotate_overlay.py` is a separate program that draws a small panel in a corner of the screen, above every other window, fullscreen ones included. Clicks go through it. It shows:
+
+```
+CPU  7 RAM 79 SWP 54 GPU  1 IO  0
+───────── 5h ──────── semana ─────
+● social  46% 03:09   56% sá 23:59
+○ juanma   0% –      100% 01:59
+○ pm     100% 01:39   27% sá 12:59
+○ hello  100% 02:20   25% do 23:00
+× amv · lucia
+```
+
+- the machine, in percent: CPU, RAM and swap in use, GPU use (one `nvidia-smi` kept running, one line every 2 seconds) and IO, which is the share of the last 10 seconds some task waited on a disk (`/proc/pressure/io`);
+- one row per account that is not failed, in rotation order: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is blue on the account that is serving, green on a free one, a grey ring on a limited one and red on a serving one that is limited;
+- `×` names the failed accounts, and `SIN CUENTA hasta HH:MM` appears when every account is limited.
+
+Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds, and the panel says `claude-rotate no responde` while that does not answer.
+
+It needs the system Python with PyQt5 (`python3-pyqt5`), an NVIDIA GPU with `nvidia-smi`, and an X display: on a Wayland desktop it runs through XWayland, whose override-redirect windows are what stay on top (checked on COSMIC 1.0). For that reason it does not know where the desktop's own panels are: `--corner` (`bottom-right`, `bottom-left`, `top-right`, `top-left`) and `--margin X Y` (default `16 72`) place it.
+
+```bash
+install -Dm 755 claude-rotate/claude_rotate_overlay.py ~/.local/bin/claude-rotate-overlay
+cp claude-rotate/contrib/claude-rotate-overlay.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now claude-rotate-overlay
+```
+
+`systemctl --user stop claude-rotate-overlay` hides it. To move it, add the flags to `ExecStart` in the unit.
+
 ## What you need to make it work
 
 ### 1. System requirements
@@ -530,6 +561,13 @@ systemctl --user disable --now claude-rotate
 rm ~/.config/systemd/user/claude-rotate.service
 rm ~/.local/bin/claude-rotate            # or: uv tool uninstall claude-rotate / pipx uninstall claude-rotate
 rm -rf ~/.config/claude-rotate           # deletes the vault (all stored tokens)
+```
+
+The on-screen panel, if you installed it:
+
+```bash
+systemctl --user disable --now claude-rotate-overlay
+rm ~/.config/systemd/user/claude-rotate-overlay.service ~/.local/bin/claude-rotate-overlay
 ```
 
 Your config dirs stay logged in to whichever account was live at that moment.
