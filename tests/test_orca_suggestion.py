@@ -70,7 +70,7 @@ def test_orca_session_showing_a_prompt_suggestion_is_reconnected(tmp_path):
 
     looks(r, cd, clock, 2)
 
-    assert pane.submitted == ["/remote-control Demo"]
+    assert pane.submitted == ["/remote-control"]
     assert pane.typed == ""
 
 
@@ -114,7 +114,7 @@ def test_orca_screen_unreadable_after_the_space_settles_nothing_and_the_next_loo
     pane.blind = False
     looks(r, cd, clock, 2)
 
-    assert pane.submitted == ["/remote-control Demo"]
+    assert pane.submitted == ["/remote-control"]
 
 
 def test_orca_box_text_gets_no_key_until_it_has_stood_for_the_settle_time(tmp_path):

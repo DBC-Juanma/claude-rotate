@@ -135,7 +135,7 @@ A switch changes the claude.ai account, so Claude Code drops every session's Rem
 
 **Disconnect bridges owned by the old account.** Some Claude Code versions keep their bridge across the switch, so the session stays listed under the old account. Each `bridge-session` entry in the transcript names the account that registered it (`ownerAccountUuid`). When a free session's bridge belongs to another account than the config dir's, claude-rotate types `/remote-control`, moves the menu cursor up to "Disconnect this session" and presses Enter (`rc_stale_disconnected`). If the option doesn't show, it closes the menu (`rc_disconnect_failed`). A bridge whose owner no entry names is read again every 5 minutes. Until then, a bridge the session already had when claude-rotate switched counts as the old account's and gets one disconnect try.
 
-**Reconnect.** `/remote-control <title>` is typed into each interactive session with no bridge, when:
+**Reconnect.** `/remote-control`, with nothing after it, is typed into each interactive session with no bridge. Claude Code 2.1.347 sends any text after the command to the model as a user message, so a title typed there reached the session as a prompt. It is typed when:
 
 - its status is `idle`, `shell` or `busy` (a session waiting on a permission prompt is skipped);
 - its input box holds nothing you typed (a draft is never sent or cleared; in an Orca terminal it gets one space and one Backspace, once, to tell it from a prompt suggestion);
@@ -152,9 +152,7 @@ Five seconds later each typed session is checked for a dialog:
 
 **Restart as a last resort.** If an earlier `/remote-control` was sent, the session is free, its parent process is a shell, and its screen shows "requires a claude.ai subscription" or "Unknown command: /remote-control", claude-rotate types `/exit` and then `claude --resume <session-id>` in the same pane, so the session reloads its login (`rc_restarted`). At most once per pane every 30 minutes.
 
-**Session names.** The command carries the session's title, so the remote session keeps the same name. That is the name you gave it (`/rename`, `--name`), else the latest title Claude Code generated (its `ai-title` entry). The name Claude Code derives from the directory (for example `myproject-81`) is never used. Titles are cleaned: control characters removed, whitespace collapsed, cut to 80 characters.
-
-**Background sessions.** A session sent to the background (`/bg`, `claude --bg`) runs in the Claude Code daemon with no terminal of its own. The daemon keeps its bridge in `<config-dir>/jobs/<id>/state.json`. When that bridge is missing or `bridgeOwnerAccountUuid` is another account, claude-rotate types `/remote-control <name>` into the `claude agents` view that has the session open. It finds the view by the session name on the separator line above the input box (`rc_reconnected_bg`). A background session not open in any agent view can't be reached. It gets at most three sends per account switch, like any other session.
+**Background sessions.** A session sent to the background (`/bg`, `claude --bg`) runs in the Claude Code daemon with no terminal of its own. The daemon keeps its bridge in `<config-dir>/jobs/<id>/state.json`. When that bridge is missing or `bridgeOwnerAccountUuid` is another account, claude-rotate types `/remote-control` into the `claude agents` view that has the session open. It finds the view by the session name on the separator line above the input box (`rc_reconnected_bg`). A background session not open in any agent view can't be reached. It gets at most three sends per account switch, like any other session.
 
 **Order with wake.** With Remote Control on, wake waits for each session's new bridge, so the continue is the first thing the new remote session shows. The registry still shows the old bridge for a few seconds after the switch; that one doesn't count.
 

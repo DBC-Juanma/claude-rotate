@@ -89,14 +89,14 @@ def test_limit_stopped_session_is_told_to_continue_once_its_three_remote_control
         r.reconnect(str(cd))
         r.wake(str(cd))
 
-    assert pane.commands == ["/remote-control Demo"] * 2
+    assert pane.commands == ["/remote-control"] * 2
 
     for _ in range(3):
         clock[0] += 3600
         r.reconnect(str(cd))
         r.wake(str(cd))
 
-    assert pane.commands == ["/remote-control Demo"] * 3 + [cr.CONTINUE_TEXT]
+    assert pane.commands == ["/remote-control"] * 3 + [cr.CONTINUE_TEXT]
 
 
 def test_background_session_whose_bridge_never_shows_gets_three_sends_per_switch(tmp_path):
@@ -110,7 +110,7 @@ def test_background_session_whose_bridge_never_shows_gets_three_sends_per_switch
         clock[0] += 3600
         r.reconnect_bg(str(cd))
 
-    assert pane.commands == ["/remote-control Night build"] * 3
+    assert pane.commands == ["/remote-control"] * 3
     assert r.ctx.out.getvalue().count("rc_last_try") == 1
 
     switch_now(r, cd, clock)
@@ -118,7 +118,7 @@ def test_background_session_whose_bridge_never_shows_gets_three_sends_per_switch
         clock[0] += 3600
         r.reconnect_bg(str(cd))
 
-    assert pane.commands == ["/remote-control Night build"] * 6
+    assert pane.commands == ["/remote-control"] * 6
 
 
 def test_remote_control_dialogs_are_told_apart_and_a_busy_screen_quoting_them_is_not_one():

@@ -100,7 +100,7 @@ def test_session_that_answers_with_the_connected_dialog_gets_it_closed_and_is_no
 
     looks(r, cd, clock, 6)
 
-    assert pane.commands == ["/remote-control Demo"]
+    assert pane.commands == ["/remote-control"]
     assert pane.escapes == 1
     assert pane.dialog is False
     assert f"rc_already_on config_dir={cd} pane={PANE} dialog=connected" in r.ctx.out.getvalue()
@@ -117,7 +117,7 @@ def test_session_found_connected_is_asked_again_once_after_the_next_switch(tmp_p
 
     looks(r, cd, clock, 6)
 
-    assert pane.commands == ["/remote-control Demo"] * 2
+    assert pane.commands == ["/remote-control"] * 2
     assert pane.escapes == 2
 
 
@@ -128,7 +128,7 @@ def test_session_whose_bridge_never_shows_gets_three_sends_per_switch_and_no_mor
 
     looks(r, cd, clock, 10)
 
-    assert pane.commands == ["/remote-control Demo"] * 3
+    assert pane.commands == ["/remote-control"] * 3
     assert r.ctx.out.getvalue().count(f"rc_last_try config_dir={cd} pane={PANE}") == 1
 
     st = cr.load_state(r.ctx)
@@ -136,7 +136,7 @@ def test_session_whose_bridge_never_shows_gets_three_sends_per_switch_and_no_mor
     cr.save_state(r.ctx, st)
     looks(r, cd, clock, 10)
 
-    assert pane.commands == ["/remote-control Demo"] * 6
+    assert pane.commands == ["/remote-control"] * 6
 
 
 def test_claude_started_under_the_claude_of_a_pane_is_not_a_session_of_that_pane():

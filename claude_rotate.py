@@ -786,7 +786,7 @@ def transcript_path(cd: str, sid: Optional[str]) -> Optional[str]:
 
 
 def clean_title(title) -> Optional[str]:
-    """title as a single line safe to type into a terminal: control characters and ESC removed, whitespace collapsed,
+    """title as a single line to show: control characters and ESC removed, whitespace collapsed,
     at most TITLE_MAX characters; None when nothing is left or title is not a string."""
     if not isinstance(title, str):
         return None
@@ -814,12 +814,6 @@ def session_title(cd: str, info: dict) -> Optional[str]:
                 if isinstance(e, dict) and e.get("type") == "ai-title":
                     title = clean_title(e.get("aiTitle")) or title
     return title
-
-
-def rc_command(cd: str, info: dict) -> str:
-    """The /remote-control command for a session, carrying its title so the remote session keeps it."""
-    title = session_title(cd, info)
-    return f"{RC_TEXT} {title}" if title else RC_TEXT
 
 
 def rc_missing(cd: str, info: dict) -> bool:
@@ -1213,7 +1207,7 @@ class Rotator:
                 continue
             if status in PROMPT_FREE:
                 escape.add(p.pane)
-            self.type_line(p, rc_command(cd, info))
+            self.type_line(p, RC_TEXT)
             self.rc_count(cd, p.pid, p.pane, switched, tries)
             sent.append(p.pane)
         if sent:
@@ -1264,8 +1258,7 @@ class Rotator:
             tries = self.rc_due(job["jobId"], switched)
             if tries is None:
                 continue
-            title = clean_title(job["name"])
-            self.type_line(p, f"{RC_TEXT} {title}" if title else RC_TEXT)
+            self.type_line(p, RC_TEXT)
             self.rc_count(cd, job["jobId"], p.pane, switched, tries)
             sent.append(p.pane)
             del due[job["name"]]
