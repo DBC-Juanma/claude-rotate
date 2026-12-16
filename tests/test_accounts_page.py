@@ -232,7 +232,6 @@ def test_a_429_waits_exactly_its_retry_after_keeps_the_last_numbers_and_shows_no
     a = view_of(ctx, prober, "a@x.com")
     assert (a["seat"], a["read_at"], a["limits"][0]["percent"], a["read_note"]) == ("team_tier_1", NOW + 10, 42, "HTTP 429")
     assert "error" not in json.dumps(a)
-    assert 'textContent = "error"' not in cr.ACCOUNTS_PAGE
     assert "a@x.com" not in cr.load_state(ctx)["dead"]
     assert "account_unreadable email=a@x.com reason=HTTP 429" in ctx.out.getvalue()
 
@@ -311,7 +310,7 @@ def test_an_expired_token_is_not_sent(world):
     assert [a["read_note"] for a in cr.accounts_view(ctx, prober.snapshot())["accounts"]] == ["token expired", "token expired"]
 
 
-def test_the_page_is_served_on_localhost_only(world):
+def test_the_accounts_are_served_as_json_on_localhost_only_and_there_is_no_page(world):
     ctx, _, prober, _ = reading_world(world)
     cold_start(ctx, prober)
     server = cr.serve_accounts(ctx, prober, 0)
@@ -320,18 +319,17 @@ def test_the_page_is_served_on_localhost_only(world):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/accounts") as r:
             view = json.load(r)
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as r:
-            page = r.read().decode()
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/accounts/a@x.com.json")
-            missing = None
-        except urllib.error.HTTPError as e:
-            missing = e.code
+        missing = []
+        for path in ("/", "/accounts/a@x.com.json"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{path}")
+                missing.append(None)
+            except urllib.error.HTTPError as e:
+                missing.append(e.code)
     finally:
         server.shutdown()
         server.server_close()
 
     assert host == "127.0.0.1"
     assert [a["email"] for a in view["accounts"]] == ["a@x.com", "b@x.com"]
-    assert page.startswith("<!DOCTYPE html>") and "/api/accounts" in page
-    assert missing == 404
+    assert missing == [404, 404]

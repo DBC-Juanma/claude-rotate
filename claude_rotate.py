@@ -88,7 +88,7 @@ BACKOFF_MAX = 3600
 READINGS_FILE = "readings.json"
 STATUSLINE_CACHE = ".usage-cache.json"
 CACHE_KINDS = (("five", "session"), ("week", "weekly_all"), ("fable", "weekly_scoped"))
-PAGE_PORT = 8790
+ACCOUNTS_PORT = 8790
 
 
 class Proc(NamedTuple):
@@ -546,7 +546,7 @@ def renew(ctx: Ctx, email: str) -> str:
 
 
 def _mark_dead(ctx: Ctx, email: str, reason: str, by: Optional[str] = None) -> str:
-    """Mark email failed for reason; by names the source ("probe" for the accounts page reader) when not a login or renewal."""
+    """Mark email failed for reason; by names the source ("probe" for the accounts reader) when not a login or renewal."""
     st = load_state(ctx)
     st["dead"][email] = {"since": (st["dead"].get(email) or {}).get("since", ctx.now()), "reason": reason, "checked": ctx.now(),
                          **({"by": by} if by else {})}
@@ -1492,7 +1492,7 @@ class Rotator:
 
     def drop_dead_live(self, cd: str) -> bool:
         """Mark the live account dead and rotate off it when its login is unusable or a session reported an auth failure;
-        rotate off it too when it is already marked failed (the accounts page reader saw it refused)."""
+        rotate off it too when it is already marked failed (the accounts reader saw it refused)."""
         ctx = self.ctx
         with ctx.lock():
             cur = current_email(cd)
@@ -1569,7 +1569,7 @@ def status(ctx: Ctx) -> None:
 
 
 def probe_token(ctx: Ctx, email: str) -> Optional[dict]:
-    """The claudeAiOauth the accounts page reads email with: the live one on a watched config dir holding it, else the
+    """The claudeAiOauth the accounts reader reads email with: the live one on a watched config dir holding it, else the
     vault slot's."""
     for cd in load_config(ctx)["config_dirs"]:
         if Path(cd).is_dir() and current_email(cd) == email:
@@ -1613,7 +1613,7 @@ def limits_of(usage) -> Optional[list]:
 
 
 def load_readings(ctx: Ctx) -> dict:
-    """The accounts page reader's last readings, {email: reading}, as it persisted them."""
+    """The accounts reader's last readings, {email: reading}, as it persisted them."""
     return read_json(ctx.root / READINGS_FILE, {})
 
 
@@ -1659,7 +1659,7 @@ BLANK_READING = {"seat": None, "limits": None, "read_at": None, "error": None, "
 
 
 class Prober:
-    """Reads each enrolled account's seat (profile) and usage for the accounts page, only when a value can have
+    """Reads each enrolled account's seat (profile) and usage for the accounts view, only when a value can have
     changed, and feeds refusals into the rotation. It owns its Ctx: Ctx.lock is not safe to share across threads.
 
     The live account of a config dir takes the statusline's fresh usage cache and is read by us at most every
@@ -1828,7 +1828,7 @@ def cached_title(cd: str, info: dict, cache: dict) -> Optional[str]:
 
 
 def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> dict:
-    """What the accounts page shows, built from named fields only (never a token): every enrolled account with its
+    """What /api/accounts returns, built from named fields only (never a token): every enrolled account with its
     state, seat, limits, token expiry, when it was last read and why the last try failed (read_note, never shown on a
     failed account, whose reason is its failure), and every watched config dir with its account and sessions.
     Times are epoch seconds. Takes no lock."""
@@ -1864,301 +1864,19 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
     return {"now": now, "accounts": accounts, "dirs": view_dirs}
 
 
-ACCOUNTS_PAGE = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>Claude accounts</title><link rel="icon" href="data:,">
-<style>
-:root{--bg:#1e1e2e;--card:#181825;--fg:#cdd6f4;--mute:#7f849c;--line:#313244;--track:#313244;
---green:#a6e3a1;--yellow:#f9e2af;--red:#f38ba8;--peach:#fab387;--blue:#89b4fa;--mauve:#cba6f7;--teal:#94e2d5;
---mono:ui-monospace,SFMono-Regular,Menlo,monospace}
-*{box-sizing:border-box}
-html{background:var(--bg)}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif;-webkit-font-smoothing:antialiased}
-.page{box-sizing:content-box;max-width:1240px;margin:0 auto;padding:28px 32px 48px}
-.m{font-family:var(--mono);font-variant-numeric:tabular-nums}
-.lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);font-weight:400}
-header{margin-bottom:24px}
-.top{display:flex;justify-content:space-between;align-items:baseline;gap:16px}
-h1{margin:0;font-size:20px;font-weight:700;line-height:1.3;color:var(--mauve)}
-#updated{font-size:11px;color:var(--mute);white-space:nowrap}
-#updated.err{color:var(--red);white-space:normal;text-align:right}
-#summary{margin:4px 0 0;color:var(--mute)}
-#summary .who{color:var(--green);font-weight:700}
-#summary .m{color:var(--peach)}
-.thead,.row{display:grid;grid-template-columns:220px repeat(3,150px) minmax(0,1fr) 100px;column-gap:20px}
-.thead{padding:0 16px 8px}
-.row{padding:14px 16px;margin-bottom:8px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--line);border-radius:8px}
-.row.s-active{border-left-color:var(--green);background:linear-gradient(90deg,rgba(166,227,161,.08),var(--card) 40%)}
-.row.s-available{border-left-color:var(--blue)}
-.row.s-limited{border-left-color:var(--peach)}
-.row.s-failed{border-left-color:var(--red);background:linear-gradient(90deg,rgba(243,139,168,.08),var(--card) 40%)}
-.r{text-align:right}
-.acc{min-width:0}
-.name{font-size:15px;font-weight:700;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--blue)}
-.name span{font-weight:400;color:var(--mute)}
-.state{margin-top:3px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--blue)}
-.state::before{content:"○ "}
-.state.active{color:var(--green)}
-.state.active::before{content:"● "}
-.state.limited{color:var(--peach)}
-.state.failed{color:var(--red)}
-.state.failed::before{content:"✕ "}
-.seat{font-size:11px;color:var(--mauve)}
-.seat.none{color:var(--red)}
-.use .lbl{display:none}
-.pct{font-size:16px;font-weight:700;line-height:1.3}
-.pct.ok{color:var(--green)}.pct.warm{color:var(--yellow)}.pct.hot{color:var(--red)}
-.pct.nil{color:var(--mute);font-weight:400}
-.bar{height:10px;margin:5px 0 4px;background:var(--track);border-radius:2px;
--webkit-mask:repeating-linear-gradient(90deg,#000 0 calc(10% - 2px),transparent calc(10% - 2px) 10%);mask:repeating-linear-gradient(90deg,#000 0 calc(10% - 2px),transparent calc(10% - 2px) 10%)}
-.bar i{display:block;height:100%;width:0;background:var(--green);transition:width .3s}
-.bar i.warm{background:var(--yellow)}.bar i.hot{background:var(--red)}
-.rs{font-size:11px;color:var(--mute)}
-.rs .cd{display:block;color:var(--teal)}
-.tl{min-width:0}
-.days{position:relative;height:15px;font-size:11px;color:var(--mute);line-height:15px}
-.days span{position:absolute;top:0;transform:translateX(-50%)}
-.track{position:relative;height:14px;border-bottom:2px solid var(--line)}
-.track.serving{border-bottom-color:var(--green)}
-.track.dead{border-bottom:2px dashed var(--red)}
-.dt{position:absolute;bottom:-6px;width:1px;height:4px;background:var(--mute)}
-.tk{position:absolute;bottom:0;width:2px;height:7px;background:var(--blue)}
-.tk.w{width:3px;height:13px;background:var(--mauve)}
-.band{position:absolute;left:0;bottom:0;height:7px;background:var(--peach);border-radius:2px}
-.free{position:absolute;bottom:0;font-size:11px;line-height:1;color:var(--peach);font-weight:700;white-space:nowrap}
-.anno{position:relative;margin-top:7px;font-size:11px;line-height:1.35;color:var(--red)}
-.anno:empty{display:none}
-.anno .free{position:static;display:block;text-align:right}
-.read{font-size:11px;color:var(--mute);padding-top:2px}
-.read.stale{color:var(--yellow)}
-@media (max-width:720px){
-.page{padding:20px 16px 40px}
-.thead{display:none}
-.row{grid-template-columns:repeat(3,minmax(0,1fr));column-gap:14px;row-gap:14px;grid-template-areas:"acc acc read" "s w ws" "tl tl tl"}
-.acc{grid-area:acc}.u-session{grid-area:s}.u-weekly_all{grid-area:w}.u-weekly_scoped{grid-area:ws}.tl{grid-area:tl}.read{grid-area:read}
-.use .lbl{display:block;margin-bottom:2px}
-}
-</style></head><body><div class="page">
-<header>
-<div class="top"><h1>Claude accounts</h1><span id="updated" class="m"></span></div>
-<p id="summary"></p>
-</header>
-<div class="thead lbl"><span>Account</span><span>5 h</span><span>Weekly</span><span>Weekly scoped</span><span>Next 7 days</span><span class="r">Read</span></div>
-<div id="rows"></div>
-</div>
-<script>
-const ORDER = {active: 0, available: 1, limited: 2, failed: 3};
-const KINDS = [["session", "5 h"], ["weekly_all", "Weekly"], ["weekly_scoped", "Weekly scoped"]];
-const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const SPAN = 7 * 86400;
-const rows = new Map();
-let offset = 0;
-const now = () => Date.now() / 1000 + offset;
-const $ = id => document.getElementById(id);
-function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
-const p2 = n => String(n).padStart(2, "0");
-const hm = d => p2(d.getHours()) + ":" + p2(d.getMinutes());
-const dayTime = t => { const d = new Date(t * 1000); return WD[d.getDay()] + " " + hm(d); };
-const clock = t => new Date(t * 1000).toDateString() === new Date(now() * 1000).toDateString() ? hm(new Date(t * 1000)) : dayTime(t);
-function left(s) {
-  s = Math.max(0, Math.floor(s));
-  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
-  if (d) return d + "d " + h + "h";
-  if (h) return h + "h " + p2(m) + "m";
-  return m + "m " + p2(s % 60) + "s";
-}
-function age(s) {
-  s = Math.max(0, Math.round(s));
-  return s < 90 ? s + " s" : s < 5400 ? Math.round(s / 60) + " min" : s < 172800 ? Math.round(s / 3600) + " h" : Math.round(s / 86400) + " d";
-}
-function split(email) { const i = email.indexOf("@"); return i < 0 ? [email, ""] : [email.slice(0, i), email.slice(i)]; }
-function shortDir(d) { const p = d.split("/"); return p[1] === "home" && p.length > 2 ? "~/" + p.slice(3).join("/") : d; }
-function plainReason(a) {
-  const r = String(a.failed.reason || "").toLowerCase();
-  if (r.includes("refresh token expired") || r.includes("invalid_grant")) return "refresh token expired: needs a new login";
-  if (a.seat === "unassigned" || r.includes("oauth_not_allowed")) return "no Claude Code seat";
-  if (r.includes("429")) return "rate limited by Anthropic";
-  if (r.includes("401") || r.includes("403")) return "login refused: needs a new login";
-  return a.failed.reason || "unknown failure";
-}
-const limit = (a, kind) => (a.limits || []).find(l => l.kind === kind);
-function weeklyUsed(a) {
-  const ps = ["weekly_all", "weekly_scoped"].map(k => limit(a, k)).filter(l => l && l.percent != null).map(l => Number(l.percent));
-  return ps.length ? Math.max(...ps) : 101;
-}
-function sortKey(a) {
-  if (a.state === "available") return weeklyUsed(a);
-  if (a.state === "limited") return a.limited_until ?? Infinity;
-  if (a.state === "failed") return a.failed && a.failed.retry != null ? a.failed.retry : Infinity;
-  return 0;
-}
-function byRank(x, y) {
-  return (ORDER[x.state] ?? 9) - (ORDER[y.state] ?? 9) || sortKey(x) - sortKey(y) || (x.email < y.email ? -1 : 1);
-}
-
-function row(email) {
-  let c = rows.get(email);
-  if (c) return c;
-  c = {root: el("div", "row"), acc: el("div", "acc"), name: el("div", "name"), state: el("div", "state"), seat: el("div", "seat"),
-       tl: el("div", "tl"), days: el("div", "days"), track: el("div", "track"), anno: el("div", "anno"), read: el("div", "read m r"), use: {}};
-  c.acc.append(c.name, c.state, c.seat);
-  c.root.append(c.acc);
-  for (const [kind, label] of KINDS) {
-    const u = {box: el("div", "use u-" + kind), pct: el("div", "pct m"), bar: el("div", "bar"), fill: el("i"), rs: el("div", "rs m")};
-    u.bar.append(u.fill);
-    u.box.append(el("div", "lbl", label), u.pct, u.bar, u.rs);
-    c.root.append(u.box); c.use[kind] = u;
-  }
-  c.tl.append(c.days, c.track, c.anno);
-  c.root.append(c.tl, c.read);
-  rows.set(email, c);
-  return c;
-}
-function fillAccount(c, a) {
-  const [n, d] = split(a.email);
-  c.name.replaceChildren(n, el("span", null, d)); c.name.title = a.email;
-  c.state.className = "state " + a.state;
-  if (a.state === "limited") {
-    c.state.replaceChildren("limited until ");
-    c.state.append(a.limited_until != null ? el("span", "m", dayTime(a.limited_until)) : "unknown");
-  } else c.state.textContent = {active: "serving", available: "available", failed: "failed"}[a.state] || a.state;
-  c.seat.className = "seat" + (a.seat === "unassigned" ? " none" : "");
-  c.seat.textContent = a.seat == null ? "seat unknown" : a.seat === "unassigned" ? "no seat" : a.seat.split("_").join(" ");
-}
-function fillUse(u, l) {
-  const p = l && l.percent != null ? Math.max(0, Number(l.percent)) : null;
-  u.bar.hidden = p == null;
-  const heat = p == null ? "nil" : p >= 80 ? "hot" : p >= 50 ? "warm" : "ok";
-  u.pct.className = "pct m " + heat;
-  u.pct.textContent = p == null ? "—" : Math.round(p) + "%";
-  u.fill.className = heat;
-  u.fill.style.width = Math.min(100, p || 0) + "%";
-  u.rs.replaceChildren();
-  if (p == null) return;
-  if (l.resets_at != null) {
-    const cd = el("span", "cd"); cd.dataset.until = l.resets_at;
-    u.rs.append("resets " + dayTime(l.resets_at), cd);
-  } else u.rs.textContent = p ? "reset unknown" : "not started";
-}
-function fillTimeline(c, a) {
-  const t0 = now(), x = t => Math.max(0, Math.min(100, (t - t0) / SPAN * 100));
-  c.days.replaceChildren(); c.track.replaceChildren(); c.anno.replaceChildren();
-  c.track.className = "track" + (a.state === "active" ? " serving" : "") + (a.state === "failed" ? " dead" : "");
-  const d = new Date(t0 * 1000); d.setHours(24, 0, 0, 0);
-  while (d.getTime() / 1000 < t0 + SPAN) {
-    const p = x(d.getTime() / 1000) + "%", lab = el("span", null, "SMTWTFS"[d.getDay()]), tick = el("i", "dt");
-    lab.style.left = p; tick.style.left = p;
-    c.days.append(lab); c.track.append(tick);
-    d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0);
-  }
-  const seen = new Set();
-  for (const l of a.limits || []) {
-    if (l.resets_at == null || l.resets_at <= t0 || l.resets_at >= t0 + SPAN) continue;
-    const weekly = l.kind !== "session", key = (weekly ? "w" : "s") + Math.round(l.resets_at / 60);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const tk = el("i", weekly ? "tk w" : "tk");
-    tk.style.left = x(l.resets_at) + "%"; tk.title = (weekly ? "weekly" : "5 h") + " resets " + dayTime(l.resets_at);
-    c.track.append(tk);
-  }
-  if (a.state === "limited") {
-    const end = a.limited_until != null ? x(a.limited_until) : 100, band = el("i", "band");
-    band.style.width = end + "%";
-    c.track.append(band);
-    const free = el("span", "free m", a.limited_until != null ? "free " + dayTime(a.limited_until) : "free time unknown");
-    if (end <= 70) { free.style.left = "calc(" + end + "% + 6px)"; c.track.append(free); }
-    else { free.style.paddingRight = (100 - end) + "%"; c.anno.append(free); }
-  }
-  if (a.state === "failed" && a.failed) {
-    const why = el("span", null, plainReason(a)); why.title = a.failed.reason;
-    c.anno.append(why, el("span", "rs m", a.failed.retry != null ? " · retry " + clock(a.failed.retry) : " · not retried on its own"));
-  }
-}
-function fillRead(c, a) {
-  c.read.className = "read m r"; c.read.title = a.read_note || "";
-  delete c.read.dataset.since;
-  if (a.read_at != null) c.read.dataset.since = a.read_at;
-  else c.read.textContent = "not read yet";
-}
-function summary(v, sorted) {
-  const sum = $("summary"), active = sorted.filter(a => a.state === "active");
-  sum.replaceChildren();
-  if (active.length) {
-    const dirs = v.dirs.filter(d => active.some(a => a.email === d.email));
-    sum.append("serving ");
-    active.forEach((a, i) => { if (i) sum.append(", "); sum.append(el("span", "who", split(a.email)[0] + "@")); });
-    if (dirs.length) sum.append(" on " + dirs.map(d => shortDir(d.dir)).join(", "));
-  } else sum.append("no account is serving");
-  sum.append(" · " + sorted.filter(a => a.state === "active" || a.state === "available").length + " of " + sorted.length + " can serve");
-  let soon = null;
-  for (const a of sorted) {
-    const t = a.state === "limited" ? a.limited_until : a.state === "failed" && a.failed ? a.failed.retry : null;
-    if (t != null && t > v.now && (!soon || t < soon.t)) soon = {t, a, word: a.state === "limited" ? " free " : " retry "};
-  }
-  if (soon) sum.append(" · " + split(soon.a.email)[0] + "@" + soon.word, el("span", "m", dayTime(soon.t)));
-}
-function render(v) {
-  offset = v.now - Date.now() / 1000;
-  const sorted = [...v.accounts].sort(byRank), box = $("rows"), seen = new Set();
-  for (const a of sorted) {
-    const c = row(a.email); seen.add(a.email);
-    c.root.className = "row s-" + a.state;
-    box.append(c.root);
-    fillAccount(c, a);
-    for (const [kind] of KINDS) fillUse(c.use[kind], limit(a, kind));
-    fillTimeline(c, a);
-    fillRead(c, a);
-  }
-  for (const [email, c] of rows) if (!seen.has(email)) { c.root.remove(); rows.delete(email); }
-  summary(v, sorted);
-  const up = $("updated"), d = new Date(v.now * 1000);
-  up.className = "m"; up.textContent = "updated " + hm(d) + ":" + p2(d.getSeconds());
-  tick();
-}
-function tick() {
-  const t = now();
-  for (const e of document.querySelectorAll("[data-until]")) {
-    const s = Number(e.dataset.until) - t;
-    e.textContent = s > 0 ? left(s) : "now";
-  }
-  for (const e of document.querySelectorAll("[data-since]")) {
-    const s = t - Number(e.dataset.since);
-    e.textContent = "read " + age(s) + " ago";
-    e.classList.toggle("stale", s > 1800);
-  }
-}
-async function load() {
-  try {
-    const r = await fetch("/api/accounts", {cache: "no-store"});
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    render(await r.json());
-  } catch (e) {
-    const up = $("updated"); up.className = "m err";
-    up.textContent = "the watcher did not answer: " + e.message;
-  }
-}
-load(); setInterval(load, 5000); setInterval(tick, 1000);
-</script></body></html>
-"""
-
-
 def serve_accounts(ctx: Ctx, prober: Prober, port: int) -> http.server.ThreadingHTTPServer:
-    """An HTTP server on 127.0.0.1:port (not started) serving the accounts page at / and its data at /api/accounts.
+    """An HTTP server on 127.0.0.1:port (not started) serving the accounts view as JSON at /api/accounts.
     ctx is only read: request threads never take its lock."""
     titles: dict = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/":
-                body, kind = ACCOUNTS_PAGE.encode(), "text/html; charset=utf-8"
-            elif self.path == "/api/accounts":
-                body, kind = json.dumps(accounts_view(ctx, prober.snapshot(), titles)).encode(), "application/json"
-            else:
+            if self.path != "/api/accounts":
                 self.send_error(404)
                 return
+            body = json.dumps(accounts_view(ctx, prober.snapshot(), titles)).encode()
             self.send_response(200)
-            self.send_header("Content-Type", kind)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -2200,7 +1918,7 @@ def main(argv=None) -> None:
     p.add_argument("--config-dir", default=None)
     p = sub.add_parser("watch")
     p.add_argument("--interval", type=float, default=15)
-    p.add_argument("--port", type=int, default=PAGE_PORT)
+    p.add_argument("--port", type=int, default=ACCOUNTS_PORT)
     a = ap.parse_args(argv)
     ctx = Ctx()
     if a.cmd == "login":
@@ -2219,9 +1937,9 @@ def main(argv=None) -> None:
         prober = Prober(Ctx(root=ctx.root))
         server = serve_accounts(Ctx(root=ctx.root), prober, a.port)
         threading.Thread(target=prober.run, name="prober", daemon=True).start()
-        threading.Thread(target=server.serve_forever, name="accounts-page", daemon=True).start()
+        threading.Thread(target=server.serve_forever, name="accounts-api", daemon=True).start()
         rotator = Rotator(ctx)
-        ctx.log("accounts_page", url=f"http://127.0.0.1:{server.server_address[1]}")
+        ctx.log("accounts_api", url=f"http://127.0.0.1:{server.server_address[1]}/api/accounts")
         rotator.run(a.interval)
 
 

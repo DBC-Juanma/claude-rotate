@@ -189,24 +189,24 @@ stateDiagram-v2
     Live --> Failed: refused login (401/403) or no usable tokens
     Available --> Failed: renewal refused
     Failed --> Available: enroll again, or a renewal (tried every 6 h) or refresh succeeds
-    Available --> Failed: the accounts page reader is refused (401/403)
+    Available --> Failed: the accounts reader is refused (401/403)
     Failed --> Available: the reader that failed it finds a seat and usage not refused
 ```
 
 `Live` is the account a config dir is on. A limited or failed account is skipped when choosing the next one. No account is ever removed from the rotation.
 
-### The accounts page
+### The accounts reading
 
-`claude-rotate watch` serves a page at http://127.0.0.1:8790 (`--port` to change it; it listens on 127.0.0.1 only). It refreshes every 5 seconds and shows, for every enrolled account:
+`claude-rotate watch` serves what it knows about the accounts as JSON at http://127.0.0.1:8790/api/accounts (`--port` to change it; it listens on 127.0.0.1 only). There is no web page: the [on-screen panel](#the-on-screen-panel-optional) draws it. It holds, for every enrolled account:
 
-- its state: active on a config dir, available, limited until a time, or `FAILED` since a time with the reason and when it is tried again;
+- its state: active on a config dir, available, limited until a time, or failed since a time with the reason and when it is tried again;
 - its seat (`seat_tier` from the OAuth profile: `team_tier_1` with a Claude Code seat, `unassigned` without one);
-- the 5-hour, weekly and weekly scoped limits with their percent and reset time (`not started` while a window has not begun);
-- when its token expires and how old the last reading is (`read 12 min ago`, amber after 30 min; `not read yet` before the first). A throttled or failed read keeps showing the age of the last good one; its reason is in the tooltip only, and a failed account shows none.
+- the 5-hour, weekly and weekly scoped limits with their percent and reset time (none while a window has not begun);
+- when its token expires and when it was last read. A throttled or failed read keeps the time of the last good one, with its reason in `read_note`.
 
-Under each active account it lists the sessions on that config dir: process id, tmux or Orca pane, title and status. Times are in local time. `/api/accounts` returns the same data as JSON; neither ever contains a token.
+For each config dir it lists the sessions on it: process id, tmux or Orca pane, title and status. Times are epoch seconds. It never contains a token.
 
-A reader thread reads an account only when a value can have changed, with the live token of a config dir that holds it, else the vault's. The live account of a config dir takes the statusline's usage cache (`<config dir>/.usage-cache.json`) when it was fetched within 5 minutes and after the switch, and sends nothing; without one it is read at most every 5 minutes (the first time 5 minutes after the switch). An idle account is read once when it stops being live, just after each reset time of its limits, and otherwise every 30 minutes. The seat (profile) is read on first sight, every 6 hours and right after a 401/403. A rate limit (429) or a network error keeps the last values and waits exactly `Retry-After`, else 5 minutes doubling up to 1 hour. At most one request goes out every 10 seconds across all accounts, and the readings are kept in `readings.json`, so a restart neither blanks the page nor reads everything again. It never refreshes a token (that is the renewal's job): an expired one is not sent. Nothing is guessed: a value never read shows as `unknown`. When a session hits its limit without a reset time, the rotation takes it from the last reading before asking the usage endpoint.
+A reader thread reads an account only when a value can have changed, with the live token of a config dir that holds it, else the vault's. The live account of a config dir takes the statusline's usage cache (`<config dir>/.usage-cache.json`) when it was fetched within 5 minutes and after the switch, and sends nothing; without one it is read at most every 5 minutes (the first time 5 minutes after the switch). An idle account is read once when it stops being live, just after each reset time of its limits, and otherwise every 30 minutes. The seat (profile) is read on first sight, every 6 hours and right after a 401/403. A rate limit (429) or a network error keeps the last values and waits exactly `Retry-After`, else 5 minutes doubling up to 1 hour. At most one request goes out every 10 seconds across all accounts, and the readings are kept in `readings.json`, so a restart neither blanks the readings nor reads everything again. It never refreshes a token (that is the renewal's job): an expired one is not sent. Nothing is guessed: a value never read is `null`. When a session hits its limit without a reset time, the rotation takes it from the last reading before asking the usage endpoint.
 
 The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for_organization`, an account without a seat) marks the account failed (`account_dead by=probe`), so it is skipped, and a config dir on it moves to the next account on the next tick. It is put back (`account_recovered`) once its profile shows a seat (`seat_tier` other than `unassigned`) and usage does not refuse it; a 429 on usage does not hold it back. A failure the reader did not find, such as an expired refresh token, is not cleared this way.
 
@@ -290,7 +290,6 @@ Then add the systemd user unit. It is `contrib/claude-rotate.service`:
 ```ini
 [Unit]
 Description=Rotate Claude Code logins across accounts on usage limits (:8790)
-Documentation=http://127.0.0.1:8790
 
 [Service]
 Type=simple
@@ -381,7 +380,7 @@ systemctl --user enable --now claude-rotate
 journalctl --user -u claude-rotate -f
 ```
 
-The first lines are `accounts_page url=http://127.0.0.1:8790` and `watch_start interval=15`. Open the [accounts page](#the-accounts-page) at that address.
+The first lines are `accounts_api url=http://127.0.0.1:8790/api/accounts` and `watch_start interval=15`. That address returns the [accounts reading](#the-accounts-reading).
 
 ### 7. Run sessions inside tmux or Orca
 
@@ -462,7 +461,7 @@ Stale-bridge disconnects also need a free session (`idle` or `shell`) and an emp
 | `claude-rotate status` | Account per watched config dir; for every account: available / limited until / failed (and when it is tried again), and token expiry. Never prints tokens |
 | `claude-rotate check` | Renew every idle account now, including limited and failed ones; exit code 1 if any fails |
 | `claude-rotate use EMAIL [--config-dir DIR]` | Switch a config dir to an account by hand. While the watcher runs, sessions stopped by a limit are woken |
-| `claude-rotate watch [--interval SECONDS] [--port PORT]` | The watch loop (default 15 seconds; 5 seconds while a post-switch guard is active), and the [accounts page](#the-accounts-page) on 127.0.0.1:`PORT` (default 8790) |
+| `claude-rotate watch [--interval SECONDS] [--port PORT]` | The watch loop (default 15 seconds; 5 seconds while a post-switch guard is active), and the [accounts reading](#the-accounts-reading) on 127.0.0.1:`PORT` (default 8790) |
 
 ### Configuration and state files
 
@@ -472,8 +471,8 @@ State lives in `$XDG_CONFIG_HOME/claude-rotate` (default `~/.config/claude-rotat
 |---|---|
 | `config.json` | `config_dirs`: the config dirs to watch; `order`: the rotation order of enrolled emails |
 | `accounts/<email>.json` | the vault: tokens (`claudeAiOauth`) and account info (`oauthAccount`) per account |
-| `state.json` | `limited` (limited-until times), `dead` (failed accounts; `by=probe` when the accounts page reader failed it), `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
-| `readings.json` | the accounts page reader's last reading per account: seat, limits, when read, last error, next try |
+| `state.json` | `limited` (limited-until times), `dead` (failed accounts; `by=probe` when the accounts reader failed it), `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
+| `readings.json` | the accounts reader's last reading per account: seat, limits, when read, last error, next try |
 | `lock` | inter-process lock shared by the watcher and the commands |
 
 Files claude-rotate reads or writes in each config dir:
@@ -502,8 +501,7 @@ Files claude-rotate reads or writes in each config dir:
 | Re-read an unknown bridge owner | 5 min |
 | `claude --resume` restart cooldown per pane | 30 min |
 | Orca CLI call timeout | 20 s |
-| Accounts page reading | live: statusline cache, else every 5 min; idle: on leaving live, after each reset, else every 30 min; seat every 6 h; one request per 10 s; after a 429 or network error, `Retry-After` or 5 min doubling up to 1 h |
-| Accounts page refresh | 5 s |
+| Accounts reading | live: statusline cache, else every 5 min; idle: on leaving live, after each reset, else every 30 min; seat every 6 h; one request per 10 s; after a 429 or network error, `Retry-After` or 5 min doubling up to 1 h |
 
 ### Log events
 
@@ -512,13 +510,13 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 | Event | Meaning |
 |---|---|
 | `watch_start` | the watcher started |
-| `accounts_page` | the accounts page is served at this address |
+| `accounts_api` | the accounts reading is served at this address |
 | `enroll` | an account was stored in the vault |
 | `switch` | a config dir moved to another account (`reason=limit` or `use`) |
 | `limit_hit` | a usage limit was found; `fallback=5h` when it had no reset time |
 | `limit_inflight_ignored` | limit errors within 90 s after a switch were ignored |
 | `all_limited` | no account is available; shows the earliest reset |
-| `account_dead` | an account's login was rejected or its slot has no usable tokens (`by=probe`: the accounts page reader was refused) |
+| `account_dead` | an account's login was rejected or its slot has no usable tokens (`by=probe`: the accounts reader was refused) |
 | `account_recovered` | an account the reader failed has a seat again and is back in the rotation |
 | `account_unreadable` | the reader got a 429, another HTTP error or a network error; the last values are kept until `retry` |
 | `renewed` / `renew_error` | idle-account renewal succeeded / failed for a non-login reason |
