@@ -1741,7 +1741,7 @@ class Prober:
         switched = st["switched_at"].get(cd, 0) if cd else 0
         cached = bool(cd) and self.take_cache(email, cd, switched, now)
         if r["refused_token"] and self.new_token(email, r["refused_token"]):
-            self.note(email, refused_token=None, retry=None, backoff=None, next=now)
+            self.note(email, refused_token=None, retry=None, backoff=None, next=now, asked_at=None)
             r = self.reading(email)
         if r["retry"] and now < r["retry"]:
             return None
@@ -1813,8 +1813,8 @@ class Prober:
                 self.recover(email, token)
             return
         later = {"next": now + IDLE_EVERY} if endpoint == "usage" else {"retry": now + IDLE_EVERY}
-        self.note(email, error=text, error_at=now, profile_at=None, backoff=None, refused_token=token_print(token), **asked,
-                  **later)
+        self.note(email, error=text, error_at=now, profile_at=None, backoff=None, refused_token=token_print(token),
+                  **asked, **later)
         with self.ctx.lock():
             if not is_dead(load_state(self.ctx), email) and self.same_token(email, token):
                 _mark_dead(self.ctx, email, text, by="probe")
