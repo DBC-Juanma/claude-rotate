@@ -6,7 +6,7 @@ PartOf=graphical-session.target
 [Service]
 ExecStart=/usr/bin/python3 %h/.local/bin/claude-rotate-overlay
 KillMode=mixed
-Restart=on-failure
+Restart=always
 RestartSec=5
 
 [Install]
