@@ -27,7 +27,7 @@ IO_STALL_LEVELS = (15, 30)
 LEVELS = ("fg", "warn", "bad")
 DAYS = ("lu", "ma", "mi", "ju", "vi", "sá", "do")
 DOTS = {"active": ("● ", "live", "fg"), "stopped": ("● ", "bad", "bad"), "available": ("● ", "ok", "fg"),
-        "limited": ("○ ", "mute", "mute")}
+        "limited": ("○ ", "mute", "mute"), "failed": ("× ", "bad", "mute")}
 GPU_QUERY = ["--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits", "-l", "2"]
 CORNERS = ("bottom-right", "bottom-left", "top-right", "top-left")
 MODES = ("collapsed", "normal", "expanded")
@@ -103,7 +103,7 @@ class Account(NamedTuple):
 
 
 class Failed(NamedTuple):
-    name: str
+    account: Account
     reason: str
     retry: Optional[float]
 
@@ -115,7 +115,6 @@ class Session(NamedTuple):
 
 class Rotation(NamedTuple):
     accounts: tuple
-    out: tuple
     stopped_until: Optional[float]
     failed: tuple
     sessions: tuple
@@ -238,7 +237,7 @@ def account(a: dict) -> Account:
 
 def rotation(doc: dict) -> Rotation:
     """What the panel shows of the watcher's /api/accounts answer: every account that is not failed, in rotation order,
-    the failed ones by name and with their reason and next try, until when nothing serves when every account is
+    the failed ones with their last reading, reason and next try, until when nothing serves when every account is
     limited, and the sessions of every config dir."""
     usable = [a for a in doc["accounts"] if a["state"] != "failed"]
     failed = [a for a in doc["accounts"] if a["state"] == "failed"]
@@ -246,9 +245,8 @@ def rotation(doc: dict) -> Rotation:
     waits = [a["limited_until"] for a in usable if a["limited_until"]]
     return Rotation(
         accounts=tuple(account(a) for a in usable),
-        out=tuple(short(a["email"]) for a in failed),
         stopped_until=None if serving or not waits else min(waits),
-        failed=tuple(Failed(short(a["email"]), a["failed"]["reason"], a["failed"]["retry"]) for a in failed),
+        failed=tuple(Failed(account(a), a["failed"]["reason"], a["failed"]["retry"]) for a in failed),
         sessions=tuple(Session(s["title"], s["status"]) for d in doc["dirs"] for s in d["sessions"]))
 
 
@@ -365,35 +363,39 @@ def strip(row: tuple) -> tuple:
     return row
 
 
+def account_row(a: Account, wide: int, now: float, detail: bool) -> tuple:
+    """One account's row: its dot and name, its 5-hour and weekly use and when each resets; with detail also the model's
+    weekly use, when the token expires and how long ago the account was read."""
+    dot, dot_tone, name_tone = DOTS[a.state]
+    row = (Cell(dot, dot_tone), Cell(f"{cut(a.name, wide).ljust(wide)} ", name_tone), used(a.session),
+           Cell(f" {when(a.session_resets, now).ljust(5)}  ", "mute"), used(a.weekly))
+    if not detail:
+        return row + (Cell(f" {when(a.weekly_resets, now)}", "mute"),)
+    token = "–" if a.token_expires is None else clock(a.token_expires)
+    return row + (Cell(f" {when(a.weekly_resets, now).ljust(8)}  ", "mute"), used(a.scoped),
+                  Cell(f"    {token.ljust(5)}  {ago(a.read_at, now).rjust(6)}", "mute"))
+
+
 def account_rows(rot: Rotation, now: float, detail: bool) -> list:
-    """The Rule naming the columns, one row per account that is not failed with its 5-hour and weekly use and when each
-    resets, and the failed accounts. With detail a row also has the model's weekly use, when the token expires and how
-    long ago the account was read, and every failed account has its own row with its reason and next try."""
-    names = [a.name for a in rot.accounts] + ([f.name for f in rot.failed] if detail else [])
-    wide = max((len(name) for name in names), default=0)
+    """The Rule naming the columns and one row per account with its 5-hour and weekly use and when each resets, the
+    failed accounts last with their last reading (the limits belong to the email, with or without a licence). With
+    detail a row also has the model's weekly use, when the token expires and how long ago the account was read, and
+    every failed account has a second row with its reason and next try."""
+    shown = list(rot.accounts) + [f.account for f in rot.failed]
+    wide = max((len(a.name) for a in shown), default=0)
     if detail:
         wide = min(max(wide, NAME_WIDE[0]), NAME_WIDE[1])
-    labels = ((wide + 3, "5h"), (wide + 15, "semana")) if rot.accounts else ()
+    labels = ((wide + 3, "5h"), (wide + 15, "semana")) if shown else ()
     if detail and labels:
         labels = ((2, "cuentas"),) + labels + ((wide + 30, "modelo"), (wide + 38, "token"), (wide + 45, "leída"))
-    rows = [Rule(labels)]
-    for a in rot.accounts:
-        dot, dot_tone, name_tone = DOTS[a.state]
-        row = (Cell(dot, dot_tone), Cell(f"{cut(a.name, wide).ljust(wide)} ", name_tone), used(a.session),
-               Cell(f" {when(a.session_resets, now).ljust(5)}  ", "mute"), used(a.weekly))
+    rows = [Rule(labels)] + [account_row(a, wide, now, detail) for a in rot.accounts]
+    for f in rot.failed:
+        rows.append(account_row(f.account, wide, now, detail))
         if detail:
-            token = "–" if a.token_expires is None else clock(a.token_expires)
-            row += (Cell(f" {when(a.weekly_resets, now).ljust(8)}  ", "mute"), used(a.scoped),
-                    Cell(f"    {token.ljust(5)}  {ago(a.read_at, now).rjust(6)}", "mute"))
-        else:
-            row += (Cell(f" {when(a.weekly_resets, now)}", "mute"),)
-        rows.append(row)
-    if detail:
-        for f in rot.failed:
             tail = f"  reint. {clock(f.retry)}" if f.retry else ""
-            room = WIDE - 3 - wide - len(tail)
+            room = WIDE - 2 - len(tail)
             reason = cut(f.reason, room)
-            rows.append((Cell("× ", "bad"), Cell(f"{cut(f.name, wide).ljust(wide)} ", "mute"))
+            rows.append((Cell("  ", "mute"),)
                         + ((Cell(reason.ljust(room), "mute"), Cell(tail, "mute")) if tail else (Cell(reason, "mute"),)))
     return rows
 
@@ -413,8 +415,8 @@ def session_rows(sessions: tuple) -> list:
 
 
 def panel(sample: Sample, rot: Optional[Rotation], now: float, mode: str = "normal") -> list:
-    """The panel's rows (rot is None when the watcher did not answer). Normal: the machine, a Rule naming the columns,
-    one row of cells per account with its 5-hour and weekly use and when each resets, and the failed accounts by name.
+    """The panel's rows (rot is None when the watcher did not answer). Normal: the machine, a Rule naming the columns
+    and one row of cells per account, failed ones included, with its 5-hour and weekly use and when each resets.
     Expanded: the machine in detail, the heaviest processes, the accounts in detail and the sessions."""
     detail = mode == "expanded"
     rows = machine_detail(sample) + heaviest(sample) if detail else [machine(sample)]
@@ -422,9 +424,7 @@ def panel(sample: Sample, rot: Optional[Rotation], now: float, mode: str = "norm
         return rows + [Rule(()), (Cell("claude-rotate no responde", "bad"),)]
     rows += account_rows(rot, now, detail)
     stopped = [(Cell(f"SIN CUENTA hasta {clock(rot.stopped_until)}", "bad"),)] if rot.stopped_until else []
-    if detail:
-        return rows + stopped + session_rows(rot.sessions)
-    return rows + stopped + ([(Cell("× ", "bad"), Cell(" · ".join(rot.out), "mute"))] if rot.out else [])
+    return rows + stopped + (session_rows(rot.sessions) if detail else [])
 
 
 def inside(x: int, y: int, size: tuple, screen: tuple) -> tuple:

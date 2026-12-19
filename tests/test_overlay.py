@@ -36,7 +36,8 @@ SCREEN = (0, 0, 2560, 1440)
 ACCOUNTS = {
     "now": NOW,
     "accounts": [
-        {"email": "a@x.com", "state": "failed", "limited_until": None, "limits": [{"kind": "session", "percent": 100, "resets_at": NOW - 60}],
+        {"email": "a@x.com", "state": "failed", "limited_until": None,
+         "limits": [{"kind": "session", "percent": 0, "resets_at": NOW - 60}, {"kind": "weekly_all", "percent": 100, "resets_at": NOW + 30000}],
          "failed": {"since": NOW - 3600, "reason": REFUSED, "retry": NOW + 1200}, "token_expires": NOW + 3000, "read_at": NOW - 4000},
         {"email": "b@x.com", "state": "active", "limited_until": None, "failed": None, "token_expires": NOW + 7200, "read_at": NOW - 190,
          "limits": [{"kind": "session", "percent": 40, "resets_at": RESET_5H},
@@ -110,12 +111,13 @@ def texts(rows):
     return [row if isinstance(row, ov.Rule) else "".join(c.text for c in row) for row in rows]
 
 
-def test_rotation_keeps_every_usable_account_in_order_and_names_the_failed_ones():
+def test_rotation_keeps_every_usable_account_in_order_and_the_failed_ones_with_their_last_reading():
     assert ov.rotation(ACCOUNTS) == ov.Rotation(
         accounts=(ov.Account("b", "active", 40, RESET_5H, 55, NOW + 4 * 86400, 27, NOW + 7200, NOW - 190),
                   ov.Account("c", "limited", 100, NOW + 7200, 16, NOW + 2 * 86400, None, NOW + 5400, NOW - 1325),
                   ov.Account("d", "limited", 34, None, 100, NOW + 3600, None, None, None)),
-        out=("a",), stopped_until=None, failed=(ov.Failed("a", REFUSED, NOW + 1200),),
+        stopped_until=None,
+        failed=(ov.Failed(ov.Account("a", "failed", 0, NOW - 60, 100, NOW + 30000, None, NOW + 3000, NOW - 4000), REFUSED, NOW + 1200),),
         sessions=(ov.Session("one", "busy"), ov.Session("two", "idle"), ov.Session("three", "shell"),
                   ov.Session("four", "waiting"), ov.Session("five", "idle"), ov.Session(None, None)))
 
@@ -138,7 +140,7 @@ def test_panel_has_the_machine_a_rule_with_the_column_names_and_one_row_per_acco
         "● b  40% 18:53   55% sá 15:53",
         "○ c 100% 17:53   16% ju 15:53",
         "○ d  34% –      100% 16:53",
-        "× a",
+        "× a   0% –      100% 00:13",
     ]
     assert rows[0] == (ov.Cell("CPU", "mute"), ov.Cell(" 59", "fg", 59), ov.Cell(" RAM", "mute"), ov.Cell(" 86", "warn", 86),
                        ov.Cell(" SWP", "mute"), ov.Cell(" 59", "fg", 59), ov.Cell(" GPU", "mute"), ov.Cell("  1", "fg", 1),
@@ -146,7 +148,8 @@ def test_panel_has_the_machine_a_rule_with_the_column_names_and_one_row_per_acco
     assert rows[2] == (ov.Cell("● ", "live"), ov.Cell("b ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
                        ov.Cell(" 55%", "fg", 55), ov.Cell(" sá 15:53", "mute"))
     assert rows[3][:3] == (ov.Cell("○ ", "mute"), ov.Cell("c ", "mute"), ov.Cell("100%", "bad", 100))
-    assert rows[5] == (ov.Cell("× ", "bad"), ov.Cell("a", "mute"))
+    assert rows[5] == (ov.Cell("× ", "bad"), ov.Cell("a ", "mute"), ov.Cell("  0%", "fg", 0), ov.Cell(" –      ", "mute"),
+                       ov.Cell("100%", "bad", 100), ov.Cell(" 00:13", "mute"))
 
 
 def test_panel_marks_what_is_full_and_a_memory_stall():
@@ -170,7 +173,7 @@ def test_panel_with_every_account_limited():
     rows = ov.panel(sample(), ov.rotation(doc), NOW)
     assert rows[2] == (ov.Cell("● ", "bad"), ov.Cell("b ", "bad"), ov.Cell("100%", "bad", 100), ov.Cell(" 18:23  ", "mute"),
                        ov.Cell(" 91%", "bad", 91), ov.Cell(" mi 15:53", "mute"))
-    assert rows[5:] == [(ov.Cell("SIN CUENTA hasta 16:53", "bad"),), (ov.Cell("× ", "bad"), ov.Cell("a", "mute"))]
+    assert texts(rows[5:]) == ["× a   0% –      100% 00:13", "SIN CUENTA hasta 16:53"]
 
 
 def test_panel_when_the_watcher_does_not_answer():
@@ -381,7 +384,8 @@ def test_the_expanded_panel_has_the_machine_the_heaviest_processes_the_accounts_
         "● b         40% 18:53   55% sá 15:53   27%    17:53   3 min",
         "○ c        100% 17:53   16% ju 15:53     –    17:23  22 min",
         "○ d         34% –      100% 16:53        –    –           –",
-        "× a        HTTP 403 oauth_not_allowed_for_organiz…  reint. 16:13",
+        "× a          0% –      100% 00:13        –    16:43     1 h",
+        "  HTTP 403 oauth_not_allowed_for_organization: OA…  reint. 16:13",
         ov.Rule(((2, "sesiones"),)),
         "? four",
         "● one",
@@ -394,7 +398,9 @@ def test_the_expanded_panel_has_the_machine_the_heaviest_processes_the_accounts_
                         ov.Cell(" 55%", "fg", 55), ov.Cell(" sá 15:53  ", "mute"), ov.Cell(" 27%", "fg", 27),
                         ov.Cell("    17:53   3 min", "mute"))
     assert rows[14][:2] == (ov.Cell("× ", "bad"), ov.Cell("a        ", "mute"))
-    assert rows[16:18] == [(ov.Cell("? ", "warn"), ov.Cell("four", "fg")), (ov.Cell("● ", "live"), ov.Cell("one", "fg"))]
+    assert rows[15] == (ov.Cell("  ", "mute"), ov.Cell("HTTP 403 oauth_not_allowed_for_organization: OA…", "mute"),
+                        ov.Cell("  reint. 16:13", "mute"))
+    assert rows[17:19] == [(ov.Cell("? ", "warn"), ov.Cell("four", "fg")), (ov.Cell("● ", "live"), ov.Cell("one", "fg"))]
 
 
 def test_the_expanded_panel_marks_what_is_full_and_what_stalls():
@@ -427,7 +433,7 @@ def test_the_expanded_panel_with_every_account_limited_and_no_session():
     doc = accounts(b={"limited_until": NOW + 9000}, a={"failed": {"since": NOW, "reason": "refresh token expired", "retry": None}})
     doc["dirs"] = []
     rows = ov.panel(sample(), ov.rotation(doc), NOW, "expanded")
-    assert rows[-2:] == [(ov.Cell("× ", "bad"), ov.Cell("a        ", "mute"), ov.Cell("refresh token expired", "mute")),
+    assert rows[-2:] == [(ov.Cell("  ", "mute"), ov.Cell("refresh token expired", "mute")),
                          (ov.Cell("SIN CUENTA hasta 16:53", "bad"),)]
 
 
@@ -441,8 +447,9 @@ def test_no_expanded_row_is_wider_than_64_characters():
     assert max(len(row) for row in rows if not isinstance(row, ov.Rule)) == 64
     assert rows[10:12] == [ov.Rule(((2, "cuentas"), (13, "5h"), (25, "semana"), (40, "modelo"), (48, "token"), (55, "leída"))),
                            "● an-extrem…  40% 18:53   55% sá 15:53   27%    17:53   3 min"]
-    assert rows[14] == "× a          HTTP 403 oauth_not_allowed_for_organ…  reint. 16:13"
-    assert rows[16:] == ["? " + "T" * 61 + "…", "● sin título", "· 1 en reposo"]
+    assert rows[14:16] == ["× a            0% –      100% 00:13        –    16:43     1 h",
+                           "  HTTP 403 oauth_not_allowed_for_organization: OA…  reint. 16:13"]
+    assert rows[17:] == ["? " + "T" * 61 + "…", "● sin título", "· 1 en reposo"]
 
 
 def test_how_long_ago_an_account_was_read():
