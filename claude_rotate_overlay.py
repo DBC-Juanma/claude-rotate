@@ -602,7 +602,8 @@ def run(url: str, layout_path: Path) -> int:
 
         def lay(self) -> None:
             """Build the rows of the current size from the last reading, resize, and put the window at its spot unless
-            the pointer holds it."""
+            the pointer holds it. It is raised every time: XWayland gives the clicks to the top window of the X11 stack,
+            and a window activated later goes above this one there even though the desktop still draws it below."""
             if self.reading is None:
                 return
             if self.saved.mode == "collapsed":
@@ -619,6 +620,7 @@ def run(url: str, layout_path: Path) -> int:
             if self.held is None:
                 self.move(*place(self.saved.spot, size, self.area()))
             self.show()
+            self.raise_()
             self.update()
 
         def controls(self, wide: int) -> dict:
