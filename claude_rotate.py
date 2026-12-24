@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 DEFAULT_CONFIG_DIR = str(Path.home() / ".claude")
 DEFAULT_ROOT = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-rotate"
@@ -628,15 +628,31 @@ def entry_error(line: str) -> Optional[Hit]:
 
 
 
-def last_turn_entry(path: str) -> Optional[str]:
-    """The last user or assistant line of a transcript, read from its tail."""
+def lines_from_end(path: str) -> Iterator[bytes]:
+    """Yield the lines of the file at path from last to first, read TAIL_BYTES at a time; nothing when it can't be
+    opened. No distance is too far: one turn's attachments alone can take more than a megabyte."""
     try:
-        with open(path, "rb") as fh:
-            fh.seek(max(0, os.path.getsize(path) - TAIL_BYTES))
-            lines = fh.read().split(b"\n")
+        fh = open(path, "rb")
     except OSError:
-        return None
-    for raw in reversed(lines):
+        return
+    with fh:
+        pos, parts = fh.seek(0, os.SEEK_END), []
+        while pos:
+            size = min(TAIL_BYTES, pos)
+            pos -= size
+            fh.seek(pos)
+            head, *rest = fh.read(size).split(b"\n")
+            if rest:
+                yield b"".join([rest.pop(), *reversed(parts)])
+                yield from reversed(rest)
+                parts = []
+            parts.append(head)
+        yield b"".join(reversed(parts))
+
+
+def last_turn_entry(path: str) -> Optional[str]:
+    """The last user or assistant line of a transcript."""
+    for raw in lines_from_end(path):
         line = raw.decode(errors="replace")
         try:
             t = json.loads(line).get("type")
@@ -661,22 +677,19 @@ def entry_note(line: str) -> Optional[Hit]:
 
 
 def is_prompt(e: dict) -> bool:
-    """Whether a transcript user entry starts a turn: not a tool result and not a note Claude Code added itself."""
+    """Whether a transcript user entry is a new message to the session: not a tool result, not a note Claude Code added
+    itself, not the summary of a compaction and not a background task's notification. Those last two leave a usage-limit
+    notice standing: Claude Code writes a "release" when a turn they start no longer has it."""
     content = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
     tool = isinstance(content, list) and any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content)
-    return not (tool or e.get("isMeta") or "toolUseResult" in e)
+    task = (e.get("origin") or {}).get("kind") == "task-notification"
+    return not (tool or task or e.get("isMeta") or e.get("isCompactSummary") or "toolUseResult" in e)
 
 
 def closing_note(path: str) -> Optional[Hit]:
-    """The usage-limit notice of a transcript's last turn, read from its tail; None when a turn started after the
-    latest notice, Claude Code took it back, or the tail holds none."""
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(max(0, os.path.getsize(path) - TAIL_BYTES))
-            lines = fh.read().split(b"\n")
-    except OSError:
-        return None
-    for raw in reversed(lines):
+    """The usage-limit notice a transcript's session stopped on; None when a new message came after the latest notice,
+    Claude Code took it back, or there is none."""
+    for raw in lines_from_end(path):
         if b'"user"' not in raw:
             continue
         line = raw.decode(errors="replace")

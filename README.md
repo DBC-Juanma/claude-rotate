@@ -113,7 +113,7 @@ An account that sits unused can expire. Every 6 hours, each enrolled account tha
 
 ### Waking stopped sessions
 
-A session is stopped by the limit when its last turn is the usage-limit error, or it ended on a usage-limit notice the watcher saw. Once the config dir is on a healthy account, and either the switch came after the error or the limit's reset time has passed, claude-rotate types this into the session (`woke`):
+A session is stopped by the limit when its last turn is the usage-limit error, or it ended on a usage-limit notice the watcher saw. The notice still counts, however far back in the transcript it is, when only a compaction summary or a background task's notification followed it; a new message to the session or a `"release"` ends it. Once the config dir is on a healthy account, and either the switch came after the error or the limit's reset time has passed, claude-rotate types this into the session (`woke`):
 
 > Account rotated (claude-rotate). The rotation is not a new task and needs no status report. If this session published artifacts, republish each from its local file so it lives on the current account and give me the new links; if it published none, say nothing about artifacts. Then resume the work you were doing when the usage limit stopped you; that limit no longer applies. If no work was in progress (it was finished, or it waits for my answer), reply in one line naming what it waits for, and never call it finished while something waits for me.
 
