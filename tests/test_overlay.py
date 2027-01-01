@@ -136,9 +136,9 @@ def test_panel_has_the_machine_a_rule_with_the_column_names_and_one_row_per_acco
     rows = ov.panel(sample(), ov.rotation(ACCOUNTS), NOW)
     assert texts(rows) == [
         "CPU 59 RAM 86 SWP 59 GPU  1 IO  3",
-        ov.Rule(((4, "5h"), (16, "semana"))),
-        "● b  40% 18:53   55% sá 15:53",
-        "○ c 100% 17:53   16% ju 15:53",
+        ov.Rule(((4, "5h"), (16, "week"))),
+        "● b  40% 18:53   55% sa 15:53",
+        "○ c 100% 17:53   16% th 15:53",
         "○ d  34% –      100% 16:53",
         "× a   0% –      100% 00:13",
     ]
@@ -146,7 +146,7 @@ def test_panel_has_the_machine_a_rule_with_the_column_names_and_one_row_per_acco
                        ov.Cell(" SWP", "mute"), ov.Cell(" 59", "fg", 59), ov.Cell(" GPU", "mute"), ov.Cell("  1", "fg", 1),
                        ov.Cell(" IO", "mute"), ov.Cell("  3", "fg", 3))
     assert rows[2] == (ov.Cell("● ", "ok"), ov.Cell("b ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
-                       ov.Cell(" 55%", "fg", 55), ov.Cell(" sá 15:53", "mute"))
+                       ov.Cell(" 55%", "fg", 55), ov.Cell(" sa 15:53", "mute"))
     assert rows[3][:3] == (ov.Cell("○ ", "mute"), ov.Cell("c ", "mute"), ov.Cell("100%", "bad", 100))
     assert rows[5] == (ov.Cell("× ", "bad"), ov.Cell("a ", "mute"), ov.Cell("  0%", "fg", 0), ov.Cell(" –      ", "mute"),
                        ov.Cell("100%", "bad", 100), ov.Cell(" 00:13", "mute"))
@@ -178,13 +178,13 @@ def test_panel_with_every_account_limited():
                                                               {"kind": "weekly_all", "percent": 91, "resets_at": NOW + 86400}]})
     rows = ov.panel(sample(), ov.rotation(doc), NOW)
     assert rows[2] == (ov.Cell("● ", "bad"), ov.Cell("b ", "bad"), ov.Cell("100%", "bad", 100), ov.Cell(" 18:23  ", "mute"),
-                       ov.Cell(" 91%", "bad", 91), ov.Cell(" mi 15:53", "mute"))
-    assert texts(rows[5:]) == ["× a   0% –      100% 00:13", "SIN CUENTA hasta 16:53"]
+                       ov.Cell(" 91%", "bad", 91), ov.Cell(" we 15:53", "mute"))
+    assert texts(rows[5:]) == ["× a   0% –      100% 00:13", "NO ACCOUNT until 16:53"]
 
 
 def test_panel_when_the_watcher_does_not_answer():
     assert texts(ov.panel(sample(), None, NOW)) == ["CPU 59 RAM 86 SWP 59 GPU  1 IO  3", ov.Rule(()),
-                                                    "claude-rotate no responde"]
+                                                    "claude-rotate not responding"]
 
 
 def test_a_reset_time_already_past_shows_as_a_dash():
@@ -375,13 +375,13 @@ TOP_CPU = (ov.Group("alpha", 17, 12.04, 15246882406), ov.Group("beta", 9, 4.0, 1
 TOP_RAM = (ov.Group("alpha", 17, 12.04, 15246882406), ov.Group("gamma", 31, 0.3, 6549825945),
            ov.Group("a-process-with-a-long-name", 1, 0.0, 314572800))
 MACHINE = [
-    ov.Rule(((2, "máquina"),)),
-    "CPU   59%  67°C  carga 10.8 11.1 13.3",
-    "RAM   86%  26.1 / 30.5 GB  espera 0.4%",
+    ov.Rule(((2, "machine"),)),
+    "CPU   59%  67°C  load 10.8 11.1 13.3",
+    "RAM   86%  26.1 / 30.5 GB  stall 0.4%",
     "SWP   59%  16.6 / 28.0 GB",
     "GPU    1%  38°C  0.9 / 15.9 GB",
-    "IO     3%  lee 12.4 MB/s  escribe 47.9 MB/s",
-    ov.Rule(((2, "por CPU"), (36, "por RAM"))),
+    "IO     3%  read 12.4 MB/s  write 47.9 MB/s",
+    ov.Rule(((2, "by CPU"), (36, "by RAM"))),
 ]
 
 
@@ -392,26 +392,26 @@ def test_the_expanded_panel_has_the_machine_the_heaviest_processes_the_accounts_
         "alpha ×17                12.0%    alpha ×17              14.2 GB",
         "beta ×9                   4.0%    gamma ×31               6.1 GB",
         "                                  a-process-with-a-lon…   0.3 GB",
-        ov.Rule(((2, "cuentas"), (11, "5h"), (23, "semana"), (38, "modelo"), (46, "token"), (53, "leída"))),
-        "● b         40% 18:53   55% sá 15:53   27%    17:53   3 min",
-        "○ c        100% 17:53   16% ju 15:53     –    17:23  22 min",
+        ov.Rule(((2, "accounts"), (11, "5h"), (23, "week"), (38, "model"), (46, "token"), (53, "read"))),
+        "● b         40% 18:53   55% sa 15:53   27%    17:53   3 min",
+        "○ c        100% 17:53   16% th 15:53     –    17:23  22 min",
         "○ d         34% –      100% 16:53        –    –           –",
         "× a          0% –      100% 00:13        –    16:43     1 h",
-        "  HTTP 403 oauth_not_allowed_for_organization: OA…  reint. 16:13",
-        ov.Rule(((2, "sesiones"),)),
+        "  HTTP 403 oauth_not_allowed_for_organization: OAu…  retry 16:13",
+        ov.Rule(((2, "sessions"),)),
         "? four",
         "● one",
-        "· 2 en reposo · 2 otras",
+        "· 2 idle · 2 other",
     ]
-    assert rows[1] == (ov.Cell("CPU  ", "mute"), ov.Cell(" 59%", "fg", 59), ov.Cell("  67°C", "fg"), ov.Cell("  carga ", "mute"),
+    assert rows[1] == (ov.Cell("CPU  ", "mute"), ov.Cell(" 59%", "fg", 59), ov.Cell("  67°C", "fg"), ov.Cell("  load ", "mute"),
                        ov.Cell("10.8 11.1 13.3", "fg"))
     assert rows[2][:2] == (ov.Cell("RAM  ", "mute"), ov.Cell(" 86%", "warn", 86))
     assert rows[11] == (ov.Cell("● ", "ok"), ov.Cell("b        ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
-                        ov.Cell(" 55%", "fg", 55), ov.Cell(" sá 15:53  ", "mute"), ov.Cell(" 27%", "fg", 27),
+                        ov.Cell(" 55%", "fg", 55), ov.Cell(" sa 15:53  ", "mute"), ov.Cell(" 27%", "fg", 27),
                         ov.Cell("    17:53   3 min", "mute"))
     assert rows[14][:2] == (ov.Cell("× ", "bad"), ov.Cell("a        ", "mute"))
-    assert rows[15] == (ov.Cell("  ", "mute"), ov.Cell("HTTP 403 oauth_not_allowed_for_organization: OA…", "mute"),
-                        ov.Cell("  reint. 16:13", "mute"))
+    assert rows[15] == (ov.Cell("  ", "mute"), ov.Cell("HTTP 403 oauth_not_allowed_for_organization: OAu…", "mute"),
+                        ov.Cell("  retry 16:13", "mute"))
     assert rows[17:19] == [(ov.Cell("? ", "warn"), ov.Cell("four", "fg")), (ov.Cell("● ", "live"), ov.Cell("one", "fg"))]
 
 
@@ -423,16 +423,16 @@ def test_the_expanded_panel_marks_what_is_full_and_what_stalls():
 
 def test_the_expanded_panel_before_the_processes_the_gpu_and_the_cpu_temperature_are_read_and_without_the_watcher():
     assert texts(ov.panel(sample(gpu=None, cpu_temp=None), None, NOW, "expanded")) == [
-        ov.Rule(((2, "máquina"),)),
-        "CPU   59%  –  carga 10.8 11.1 13.3",
-        "RAM   86%  26.1 / 30.5 GB  espera 0.4%",
+        ov.Rule(((2, "machine"),)),
+        "CPU   59%  –  load 10.8 11.1 13.3",
+        "RAM   86%  26.1 / 30.5 GB  stall 0.4%",
         "SWP   59%  16.6 / 28.0 GB",
         "GPU    …",
-        "IO     3%  lee 12.4 MB/s  escribe 47.9 MB/s",
-        ov.Rule(((2, "por CPU"), (36, "por RAM"))),
+        "IO     3%  read 12.4 MB/s  write 47.9 MB/s",
+        ov.Rule(((2, "by CPU"), (36, "by RAM"))),
         "…",
         ov.Rule(()),
-        "claude-rotate no responde",
+        "claude-rotate not responding",
     ]
 
 
@@ -447,8 +447,8 @@ def test_the_expanded_panel_with_every_account_limited_and_no_session():
     doc["dirs"] = []
     rows = ov.panel(sample(), ov.rotation(doc), NOW, "expanded")
     assert rows[-3][:2] == (ov.Cell("! ", "warn"), ov.Cell("a        ", "warn"))
-    assert rows[-2:] == [(ov.Cell("  ", "mute"), ov.Cell("login caducado: invalid_grant", "mute")),
-                         (ov.Cell("SIN CUENTA hasta 16:53", "bad"),)]
+    assert rows[-2:] == [(ov.Cell("  ", "mute"), ov.Cell("login expired: invalid_grant", "mute")),
+                         (ov.Cell("NO ACCOUNT until 16:53", "bad"),)]
 
 
 def test_no_expanded_row_is_wider_than_64_characters():
@@ -459,11 +459,11 @@ def test_no_expanded_row_is_wider_than_64_characters():
     rows = texts(ov.panel(sample(top_cpu=TOP_CPU, top_ram=TOP_RAM), ov.rotation(doc), NOW, "expanded"))
 
     assert max(len(row) for row in rows if not isinstance(row, ov.Rule)) == 64
-    assert rows[10:12] == [ov.Rule(((2, "cuentas"), (13, "5h"), (25, "semana"), (40, "modelo"), (48, "token"), (55, "leída"))),
-                           "● an-extrem…  40% 18:53   55% sá 15:53   27%    17:53   3 min"]
+    assert rows[10:12] == [ov.Rule(((2, "accounts"), (13, "5h"), (25, "week"), (40, "model"), (48, "token"), (55, "read"))),
+                           "● an-extrem…  40% 18:53   55% sa 15:53   27%    17:53   3 min"]
     assert rows[14:16] == ["× a            0% –      100% 00:13        –    16:43     1 h",
-                           "  HTTP 403 oauth_not_allowed_for_organization: OA…  reint. 16:13"]
-    assert rows[17:] == ["? " + "T" * 61 + "…", "● sin título", "· 1 en reposo"]
+                           "  HTTP 403 oauth_not_allowed_for_organization: OAu…  retry 16:13"]
+    assert rows[17:] == ["? " + "T" * 61 + "…", "● untitled", "· 1 idle"]
 
 
 def test_how_long_ago_an_account_was_read():

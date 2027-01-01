@@ -28,7 +28,7 @@ USE_LEVELS = (75, 90)
 MEMORY_STALL_LEVELS = (5, 10)
 IO_STALL_LEVELS = (15, 30)
 LEVELS = ("fg", "warn", "bad")
-DAYS = ("lu", "ma", "mi", "ju", "vi", "sá", "do")
+DAYS = ("mo", "tu", "we", "th", "fr", "sa", "su")
 DOTS = {"active": ("● ", "ok", "fg"), "stopped": ("● ", "bad", "bad"), "available": ("● ", "live", "fg"),
         "limited": ("○ ", "mute", "mute"), "failed": ("× ", "bad", "mute"), "expired": ("! ", "warn", "warn")}
 GPU_QUERY = ["--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits", "-l", "2"]
@@ -324,23 +324,23 @@ def machine_detail(sample: Sample) -> list:
         (Cell(label.ljust(5), "mute"), Cell("  …", tone) if value is None else Cell(f"{value:>3}%", tone, value))
         for label, value, tone in marks(sample))
     rows = [
-        cpu + (Cell("  –" if sample.cpu_temp is None else f"  {sample.cpu_temp}°C", "fg"), Cell("  carga ", "mute"),
+        cpu + (Cell("  –" if sample.cpu_temp is None else f"  {sample.cpu_temp}°C", "fg"), Cell("  load ", "mute"),
                Cell(" ".join(f"{v:.1f}" for v in sample.load), "fg")),
-        ram + (Cell(f"  {m.ram_used / 2**20:.1f} / {m.ram_total / 2**20:.1f} GB", "fg"), Cell("  espera ", "mute"),
+        ram + (Cell(f"  {m.ram_used / 2**20:.1f} / {m.ram_total / 2**20:.1f} GB", "fg"), Cell("  stall ", "mute"),
                Cell(f"{sample.memory_stall:.1f}%", level(sample.memory_stall, MEMORY_STALL_LEVELS))),
         swap + (Cell(f"  {m.swap_used / 2**20:.1f} / {m.swap_total / 2**20:.1f} GB", "fg"),),
         graphics + (() if g is None else (
             Cell(f"  {g.temperature}°C  {g.memory_used / 2**10:.1f} / {g.memory_total / 2**10:.1f} GB", "fg"),)),
-        io + (Cell("  lee ", "mute"), Cell(f"{sample.read_rate / 1e6:.1f} MB/s", "fg"), Cell("  escribe ", "mute"),
+        io + (Cell("  read ", "mute"), Cell(f"{sample.read_rate / 1e6:.1f} MB/s", "fg"), Cell("  write ", "mute"),
               Cell(f"{sample.write_rate / 1e6:.1f} MB/s", "fg")),
     ]
-    return [Rule(((2, "máquina"),))] + rows
+    return [Rule(((2, "machine"),))] + rows
 
 
 def heaviest(sample: Sample) -> list:
     """The process groups that use most CPU, beside the ones that hold most RAM; an ellipsis for a list not read yet."""
     name_wide, value_wide = PROCESS_WIDE
-    rule = Rule(((2, "por CPU"), (name_wide + value_wide + 6, "por RAM")))
+    rule = Rule(((2, "by CPU"), (name_wide + value_wide + 6, "by RAM")))
     if sample.top_ram is None:
         return [rule, (Cell("…", "mute"),)]
 
@@ -390,16 +390,16 @@ def account_rows(rot: Rotation, now: float, detail: bool) -> list:
     wide = max((len(a.name) for a in shown), default=0)
     if detail:
         wide = min(max(wide, NAME_WIDE[0]), NAME_WIDE[1])
-    labels = ((wide + 3, "5h"), (wide + 15, "semana")) if shown else ()
+    labels = ((wide + 3, "5h"), (wide + 15, "week")) if shown else ()
     if detail and labels:
-        labels = ((2, "cuentas"),) + labels + ((wide + 30, "modelo"), (wide + 38, "token"), (wide + 45, "leída"))
+        labels = ((2, "accounts"),) + labels + ((wide + 30, "model"), (wide + 38, "token"), (wide + 45, "read"))
     rows = [Rule(labels)] + [account_row(a, wide, now, detail) for a in rot.accounts]
     for f in rot.failed:
         rows.append(account_row(f.account, wide, now, detail))
         if detail:
-            tail = f"  reint. {clock(f.retry)}" if f.retry else ""
+            tail = f"  retry {clock(f.retry)}" if f.retry else ""
             room = WIDE - 2 - len(tail)
-            reason = cut(f"login caducado: {f.reason}" if f.account.state == "expired" else f.reason, room)
+            reason = cut(f"login expired: {f.reason}" if f.account.state == "expired" else f.reason, room)
             rows.append((Cell("  ", "mute"),)
                         + ((Cell(reason.ljust(room), "mute"), Cell(tail, "mute")) if tail else (Cell(reason, "mute"),)))
     return rows
@@ -410,12 +410,12 @@ def session_rows(sessions: tuple) -> list:
     in any other state; nothing without sessions."""
     if not sessions:
         return []
-    rows = [Rule(((2, "sesiones"),))]
+    rows = [Rule(((2, "sessions"),))]
     for status, dot, tone in (("waiting", "? ", "warn"), ("busy", "● ", "live")):
-        rows += [(Cell(dot, tone), Cell(cut(s.title or "sin título", WIDE - 2), "fg")) for s in sessions if s.status == status]
+        rows += [(Cell(dot, tone), Cell(cut(s.title or "untitled", WIDE - 2), "fg")) for s in sessions if s.status == status]
     idle = sum(s.status == "idle" for s in sessions)
     other = sum(s.status not in ("waiting", "busy", "idle") for s in sessions)
-    parts = [f"{n} {what}" for n, what in ((idle, "en reposo"), (other, "otras")) if n]
+    parts = [f"{n} {what}" for n, what in ((idle, "idle"), (other, "other")) if n]
     return rows + ([(Cell("· ", "mute"), Cell(" · ".join(parts), "mute"))] if parts else [])
 
 
@@ -426,9 +426,9 @@ def panel(sample: Sample, rot: Optional[Rotation], now: float, mode: str = "norm
     detail = mode == "expanded"
     rows = machine_detail(sample) + heaviest(sample) if detail else [machine(sample)]
     if rot is None:
-        return rows + [Rule(()), (Cell("claude-rotate no responde", "bad"),)]
+        return rows + [Rule(()), (Cell("claude-rotate not responding", "bad"),)]
     rows += account_rows(rot, now, detail)
-    stopped = [(Cell(f"SIN CUENTA hasta {clock(rot.stopped_until)}", "bad"),)] if rot.stopped_until else []
+    stopped = [(Cell(f"NO ACCOUNT until {clock(rot.stopped_until)}", "bad"),)] if rot.stopped_until else []
     return rows + stopped + (session_rows(rot.sessions) if detail else [])
 
 

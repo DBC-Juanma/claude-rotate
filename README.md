@@ -6,11 +6,40 @@ It is a single Python file with no dependencies. It runs on Linux as a backgroun
 
 > **Read your plan's terms first.** claude-rotate only switches between accounts that you own and have logged into yourself. Anthropic's terms for your plan decide whether you may use several subscriptions this way. Following them is your responsibility.
 
+## Features
+
+- **Automatic rotation.** When a session hits `You've hit your limit`, the config dir is switched to the next account that has quota, with no browser login.
+- **Sessions resume on their own.** Every session the limit stopped is told to continue, in tmux or in Orca.
+- **Safe token handling.** One vault slot per account, ownership checked against the OAuth profile endpoint, so a rotated refresh token is never filed under the wrong account.
+- **Idle accounts stay logged in.** Their tokens are renewed every 6 hours without spending quota.
+- **Remote Control survives the switch.** Bridges of the old account are closed and `/remote-control` is reconnected.
+- **Live usage per account.** A local JSON endpoint (`http://127.0.0.1:8790/api/accounts`) with each account's 5-hour and weekly use, reset times and state.
+- **Optional on-screen panel** with the machine's load and every account's usage, marking limited, failed and expired-login accounts.
+
+## Quick start
+
+```bash
+git clone https://github.com/DBC-Juanma/claude-rotate
+install -Dm 755 claude-rotate/claude_rotate.py ~/.local/bin/claude-rotate
+mkdir -p ~/.config/systemd/user && cp claude-rotate/contrib/claude-rotate.service ~/.config/systemd/user/
+
+claude-rotate login          # once per account, in the order you want them used
+claude-rotate status         # every account with its state and token expiry
+
+systemctl --user daemon-reload
+systemctl --user enable --now claude-rotate
+```
+
+Then run Claude Code inside tmux or Orca as usual. The full steps are in [What you need to make it work](#what-you-need-to-make-it-work).
+
+## Contents
+
 - [The problem](#the-problem)
 - [How it works](#how-it-works)
 - [What you need to make it work](#what-you-need-to-make-it-work)
 - [Troubleshooting](#troubleshooting)
 - [Reference](#reference)
+- [Development](#development)
 
 ## The problem
 
@@ -216,41 +245,41 @@ The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for
 
 ```
 CPU  7 RAM 79 SWP 54 GPU  1 IO  0
-───────── 5h ──────── semana  ▢ ▁
-● social  46% 03:09   56% sá 23:59
+───────── 5h ──────── week ──  ▢ ▁
+● social  46% 03:09   56% sa 23:59
 ○ juanma   0% –      100% 01:59
-○ pm     100% 01:39   27% sá 12:59
-○ hello  100% 02:20   25% do 23:00
+○ pm     100% 01:39   27% sa 12:59
+○ hello  100% 02:20   25% su 23:00
 × amv · lucia
 ```
 
 - the machine, in percent: CPU, RAM and swap in use, GPU use (one `nvidia-smi` kept running, one line every 2 seconds) and IO, which is the share of the last 10 seconds some task waited on a disk (`/proc/pressure/io`);
 - one row per account that is not failed, in rotation order: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
-- `×` names the failed accounts and an amber `!` the ones whose login expired (the refresh token was refused, the tokens are gone or the API answered 401), which only a new `claude-rotate login` and `enroll` bring back; and `SIN CUENTA hasta HH:MM` appears when every account is limited.
+- `×` names the failed accounts and an amber `!` the ones whose login expired (the refresh token was refused, the tokens are gone or the API answered 401), which only a new `claude-rotate login` and `enroll` bring back; and `NO ACCOUNT until HH:MM` appears when every account is limited.
 
 **Expanded** shows much more, in four blocks:
 
 ```
-── máquina ───────────────────────────────────────────────── ▫ ▁
-CPU   17%  67°C  carga 10.8 11.1 13.3
-RAM   88%  26.8 / 30.5 GB  espera 0.3%
+── machine ───────────────────────────────────────────────── ▫ ▁
+CPU   17%  67°C  load 10.8 11.1 13.3
+RAM   88%  26.8 / 30.5 GB  stall 0.3%
 SWP   59%  16.5 / 28.0 GB
 GPU    0%  41°C  3.1 / 16.0 GB
-IO     0%  lee 1.2 MB/s  escribe 14.0 MB/s
-── por CPU ──────────────────────── por RAM ────────────────────
+IO     0%  read 1.2 MB/s  write 14.0 MB/s
+── by CPU ───────────────────────── by RAM ─────────────────────
 claude ×17               12.0%    claude ×17              14.2 GB
 node ×9                   4.0%    chrome ×31               6.1 GB
-── cuentas ─ 5h ──────── semana ──────── modelo ─ token ─ leída ─
-● social    46% 03:09   56% sá 23:59   31%    12:40   3 min
-○ pm       100% 01:39   27% sá 12:59    5%    14:02  22 min
-× amv      HTTP 403 oauth_not_allowed_for_organiz…  reint. 10:36
-── sesiones ────────────────────────────────────────────────────
+── accounts 5h ──────── week ────────── model ── token ─ read ──
+● social    46% 03:09   56% sa 23:59   31%    12:40   3 min
+○ pm       100% 01:39   27% sa 12:59    5%    14:02  22 min
+× amv      HTTP 403 oauth_not_allowed_for_organiz…  retry 10:36
+── sessions ────────────────────────────────────────────────────
 ? a session that waits for you
 ● a session that is working
-· 7 en reposo · 5 otras
+· 7 idle · 5 other
 ```
 
-- the machine: each percent of the normal row, then the CPU's temperature (the hwmon chip `k10temp`, `coretemp` or `zenpower`) and the load averages, RAM and swap in GB and the memory stall (`espera`), the GPU's temperature and memory, and what the disks read and write;
+- the machine: each percent of the normal row, then the CPU's temperature (the hwmon chip `k10temp`, `coretemp` or `zenpower`) and the load averages, RAM and swap in GB and the memory stall (`stall`), the GPU's temperature and memory, and what the disks read and write;
 - the four groups of same-named processes that use most CPU and the four that hold most RAM. CPU is the percent of the whole machine, on the same scale as the CPU number; RAM is the sum of the group's resident memory, which counts shared pages once per process. Processes are read only while the panel is expanded, and the CPU list shows `…` until the second reading;
 - the accounts: the normal columns, then the weekly use of the model (`weekly_scoped`), when the token expires and how long ago the account was read. Every failed account has its own row with the reason and when it is tried again;
 - the sessions: the ones waiting for you (`?`) and the ones working (`●`) by title, then how many are idle and how many are in any other state.
@@ -259,7 +288,7 @@ node ×9                   4.0%    chrome ×31               6.1 GB
 
 The two buttons at the right of the first separator change the size: the square toggles normal and expanded, the bar collapses. A click on the collapsed dot returns to normal. Dragging from any other point moves the panel, collapsed too; it stays where it is dropped and never leaves the screen. When the size changes, the corner of the panel nearest to the screen's edge stays in place, so it grows inwards. Size and position are kept in `overlay.json` in claude-rotate's [state directory](#configuration-and-state-files) (`--layout PATH` for another file) and survive a restart. A click on the panel is taken by the panel: it does not reach the window under it.
 
-Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds (`--url` for another address), and the panel says `claude-rotate no responde` while that does not answer.
+Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds (`--url` for another address), and the panel says `claude-rotate not responding` while that does not answer.
 
 It needs the system Python with GTK 3 and layer-shell (`sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1`), an NVIDIA GPU with `nvidia-smi`, and a Wayland desktop with `zwlr_layer_shell_v1` (checked on COSMIC; GNOME does not have it). It does not use XWayland. It is on the layer of the desktop's own panels: above every window, and hidden by a full-screen one such as a game. It does not avoid those panels: the first time it appears 16 pixels from the right edge and 72 from the bottom of the first monitor, and from then on where you drag it.
 
@@ -603,6 +632,17 @@ rm -f ~/.config/claude-rotate/overlay.json
 
 Your config dirs stay logged in to whichever account was live at that moment.
 
-### License
+## Development
 
-MIT
+```bash
+git clone https://github.com/DBC-Juanma/claude-rotate
+cd claude-rotate
+uv sync
+uv run pytest tests/test_overlay.py    # one test file at a time
+```
+
+The watcher is `claude_rotate.py` and the panel is `claude_rotate_overlay.py`, one file each, with no runtime dependencies. The tests mock every external service (the OAuth endpoints, tmux, Orca and `/proc`) and never touch a real account.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
