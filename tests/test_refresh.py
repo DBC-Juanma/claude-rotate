@@ -124,3 +124,28 @@ def test_the_refresh_request_needs_its_header(world, path, headers, code, asked)
         server.server_close()
 
     assert (got, r.refreshing(), prober.wanted.is_set()) == (code, asked, asked)
+
+
+@pytest.mark.parametrize("method, path", [("GET", "/api/accounts"), ("POST", "/api/refresh")])
+def test_a_request_for_another_host_name_is_refused(world, method, path):
+    ctx, _, prober, _ = reading_world(world)
+    r = cr.Rotator(ctx)
+    server = cr.serve_accounts(ctx, prober, r, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    codes = []
+    try:
+        for host in (f"evil.example:{port}", f"localhost:{port}"):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
+                                         headers={"Host": host, "X-Claude-Rotate": "1"})
+            try:
+                codes.append(urllib.request.urlopen(req).status)
+            except urllib.error.HTTPError as e:
+                codes.append(e.code)
+            if len(codes) == 1:
+                assert not r.refreshing()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert codes == [403, 200 if method == "GET" else 202]

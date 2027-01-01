@@ -1981,11 +1981,22 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
 def serve_accounts(ctx: Ctx, prober: Prober, rotator: Rotator, port: int) -> http.server.ThreadingHTTPServer:
     """An HTTP server on 127.0.0.1:port (not started) serving the accounts view as JSON at /api/accounts, and taking
     POST /api/refresh: read every account now and rotate if another is available. That one needs the REFRESH_HEADER,
-    which a web page open in a browser cannot send here. ctx is only read: request threads never take its lock."""
+    which a web page open in a browser cannot send here. A request for any host but this server's own address gets a 403,
+    so a page whose name was pointed at 127.0.0.1 reads nothing. ctx is only read: request threads never take its lock."""
     titles: dict = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def local(self) -> bool:
+            """Whether the request names this server as its host; answers 403 when it does not."""
+            port = self.server.server_address[1]
+            if self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                return True
+            self.send_error(403)
+            return False
+
         def do_GET(self):
+            if not self.local():
+                return
             if self.path != "/api/accounts":
                 self.send_error(404)
                 return
@@ -1999,6 +2010,8 @@ def serve_accounts(ctx: Ctx, prober: Prober, rotator: Rotator, port: int) -> htt
             self.wfile.write(body)
 
         def do_POST(self):
+            if not self.local():
+                return
             if self.path != "/api/refresh":
                 self.send_error(404)
                 return
