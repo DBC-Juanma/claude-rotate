@@ -82,8 +82,8 @@ SHELLS = ("bash", "zsh", "sh", "fish", "dash")
 IDLE_STOPS = ("end_turn", "stop_sequence")
 PROBE_STEP = 5
 LIVE_EVERY = 300
-IDLE_EVERY = 1800
-PROFILE_EVERY = 6 * 3600
+IDLE_EVERY = 300
+PROFILE_EVERY = 300
 RESET_GRACE = 60
 STAGGER = 10
 BACKOFF_MIN = 300
@@ -1559,7 +1559,7 @@ class Rotator:
                 return False
             if not failed:
                 _mark_dead(ctx, cur, fresh[0].text[:160] if fresh else "live login has no usable tokens",
-                           login=fresh[0].login if fresh else True)
+                           by="probe" if fresh and not fresh[0].login else None, login=fresh[0].login if fresh else True)
         return self.rotate(cd)
 
     def recover(self, cd: str) -> None:
@@ -1713,7 +1713,7 @@ def next_read(limits: Optional[list], now: float) -> float:
 
 
 BLANK_READING = {"seat": None, "limits": None, "read_at": None, "error": None, "error_at": None, "profile_at": None,
-                 "asked_at": None, "next": 0, "retry": None, "backoff": None, "live": None, "refused_token": None}
+                 "seat_next": 0, "asked_at": None, "next": 0, "retry": None, "backoff": None, "live": None, "refused_token": None}
 
 
 def token_print(token: str) -> str:
@@ -1728,13 +1728,13 @@ def current_limits(limits: Optional[list], now: float) -> Optional[list]:
 
 
 class Prober:
-    """Reads each enrolled account's seat (profile) and usage for the accounts view, only when a value can have
-    changed, and feeds refusals into the rotation. It owns its Ctx: Ctx.lock is not safe to share across threads.
+    """Reads each enrolled account's seat (profile) and usage for the accounts view every 5 minutes, and feeds refusals into the rotation. It owns its Ctx: Ctx.lock is not safe to share across threads.
 
     The live account of a config dir takes the statusline's fresh usage cache and is read by us at most every
     LIVE_EVERY when there is none; an idle account is read when it stops being live, just after each of its resets,
-    and otherwise every IDLE_EVERY; the profile on first sight, every PROFILE_EVERY and right after a 401/403. A 429 or
-    a network error keeps the last reading and waits Retry-After, else BACKOFF_MIN doubling up to BACKOFF_MAX. At most
+    and otherwise every IDLE_EVERY; the profile, which says whether it has a licence, on first sight, every
+    PROFILE_EVERY (seat_next) whatever usage is waiting for, and right after a 401/403. A 429 or a network error on
+    usage keeps the last reading and waits Retry-After, else BACKOFF_MIN doubling up to BACKOFF_MAX. At most
     one request goes out every STAGGER seconds.
 
     readings[email] (persisted in READINGS_FILE) holds the last values read (seat, limits, read_at), the last error and
@@ -1770,7 +1770,7 @@ class Prober:
             save_state(ctx, st)
         for email in emails:
             limited = (self.reading(email)["error"] or "").startswith("HTTP 429")
-            self.note(email, next=now, asked_at=None, **({} if limited else {"retry": None, "backoff": None}))
+            self.note(email, next=now, seat_next=now, asked_at=None, **({} if limited else {"retry": None, "backoff": None}))
 
     def snapshot(self) -> dict:
         with self.guard:
@@ -1831,18 +1831,16 @@ class Prober:
         switched = max(st["switched_at"].get(cd, 0), self.since.get(cd, 0)) if cd else 0
         cached = bool(cd) and self.take_cache(email, cd, switched, now)
         if r["refused_token"] and self.new_token(email, r["refused_token"]):
-            self.note(email, refused_token=None, retry=None, backoff=None, next=now, asked_at=None)
+            self.note(email, refused_token=None, retry=None, backoff=None, next=now, asked_at=None, seat_next=now)
             r = self.reading(email)
+        if now >= r["seat_next"]:
+            return "profile"
         if r["retry"] and now < r["retry"]:
             return None
-        if r["profile_at"] is None or now >= r["profile_at"] + PROFILE_EVERY:
-            return "profile"
         if cd:
             usage = not cached and now >= max(r["asked_at"] or 0, switched) + LIVE_EVERY
         else:
             usage = now >= r["next"]
-        if usage and (st["dead"].get(email) or {}).get("by") == "probe" and r["profile_at"] < r["next"]:
-            return "profile"
         return "usage" if usage else None
 
     def take_cache(self, email: str, cd: str, switched: float, now: float) -> bool:
@@ -1872,9 +1870,12 @@ class Prober:
             oauth = probe_token(ctx, email) or {}
         now, token, exp = ctx.now(), oauth.get("accessToken"), oauth.get("expiresAt")
         if not token or (exp is not None and exp <= now * 1000):
-            self.note(email, error="token expired" if token else "no token", error_at=now, retry=now + LIVE_EVERY)
+            self.note(email, error="token expired" if token else "no token", error_at=now, retry=now + LIVE_EVERY,
+                      seat_next=now + LIVE_EVERY)
             return
         self.asked = now
+        if endpoint == "profile":
+            self.note(email, seat_next=now + PROFILE_EVERY)
         asked = {"asked_at": now} if endpoint == "usage" else {}
         try:
             if endpoint == "profile":
@@ -1885,10 +1886,15 @@ class Prober:
             self.refused(email, endpoint, token, e, now)
             return
         except (urllib.error.URLError, OSError, ValueError) as e:
-            self.back_off(email, f"{type(e).__name__} {e}"[:240], None, now, asked)
+            self.back_off(email, endpoint, f"{type(e).__name__} {e}"[:240], None, now, asked)
             return
         if endpoint == "profile":
-            self.note(email, seat=seat, profile_at=now, error=None, error_at=None, retry=None, backoff=None)
+            held = (self.reading(email)["retry"] or 0) > now
+            self.note(email, seat=seat, profile_at=now, **({} if held else {"error": None, "error_at": None, "retry": None, "backoff": None}))
+            if held:
+                self.recover(email, token)
+            elif seat != "unassigned" and is_dead(load_state(ctx), email):
+                self.note(email, next=now, asked_at=None)
             return
         self.note(email, limits=limits, read_at=now, next=next_read(limits, now), error=None, error_at=None, retry=None,
                   backoff=None, refused_token=None, **asked)
@@ -1898,18 +1904,26 @@ class Prober:
         text = refusal_text(e.code, e.read())
         asked = {"asked_at": now} if endpoint == "usage" else {}
         if e.code not in REFUSED_STATUSES:
-            self.back_off(email, text, retry_after(e), now, asked)
+            self.back_off(email, endpoint, text, retry_after(e), now, asked)
             if endpoint == "usage":
                 self.recover(email, token)
             return
-        later = {"next": now + IDLE_EVERY} if endpoint == "usage" else {"retry": now + IDLE_EVERY}
+        later = {"next": now + IDLE_EVERY, "seat_next": now} if endpoint == "usage" else {"retry": now + IDLE_EVERY}
         self.note(email, error=text, error_at=now, profile_at=None, backoff=None, refused_token=token_print(token),
                   **asked, **later)
         with self.ctx.lock():
             if not is_dead(load_state(self.ctx), email) and self.same_token(email, token):
                 _mark_dead(self.ctx, email, text, by="probe", login=e.code == 401)
 
-    def back_off(self, email: str, text: str, wait: Optional[int], now: float, asked: dict) -> None:
+    def back_off(self, email: str, endpoint: str, text: str, wait: Optional[int], now: float, asked: dict) -> None:
+        """Keep the last values and wait before asking endpoint again. Each endpoint waits on its own, so a rate limit on
+        usage does not hold back the seat."""
+        if endpoint == "profile":
+            again = now + max(wait or 0, PROFILE_EVERY)
+            held = (self.reading(email)["retry"] or 0) > now
+            self.note(email, seat_next=again, **({} if held else {"error": text, "error_at": now}))
+            self.ctx.log("account_unreadable", email=email, reason=text, retry=fmt_ts(again))
+            return
         backoff = self.reading(email)["backoff"]
         if not wait:
             backoff = BACKOFF_MIN if backoff is None else min(backoff * 2, BACKOFF_MAX)
@@ -1925,7 +1939,8 @@ class Prober:
             return
         with self.ctx.lock():
             st = load_state(self.ctx)
-            if (st["dead"].get(email) or {}).get("by") == "probe" and self.same_token(email, token):
+            dead = st["dead"].get(email) or {}
+            if dead.get("by") == "probe" and r["profile_at"] >= dead["checked"] and self.same_token(email, token):
                 st["dead"].pop(email)
                 save_state(self.ctx, st)
                 self.ctx.log("account_recovered", email=email)

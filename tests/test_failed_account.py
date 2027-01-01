@@ -22,6 +22,7 @@ def test_an_account_its_organization_refuses_is_left_at_once_and_the_stopped_ses
     assert cr.current_email(str(cd)) == "b@x.com"
     assert cr.load_state(ctx)["dead"]["a@x.com"]["reason"].startswith("Your organization has disabled")
     assert "login" not in cr.load_state(ctx)["dead"]["a@x.com"]
+    assert cr.load_state(ctx)["dead"]["a@x.com"]["by"] == "probe"
     assert panes.submitted == [("%1", cr.CONTINUE_TEXT)]
 
 

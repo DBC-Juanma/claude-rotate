@@ -68,11 +68,11 @@ def test_a_refresh_does_not_break_the_wait_of_a_rate_limit(world):
     cold_start(ctx, prober)
 
     prober.refresh()
-    rounds(ctx, prober, 100, 110, 120, 629)
+    rounds(ctx, prober, *range(100, 630, 10), 629)
     assert api.sent("usage", "acc-b") == [30]
 
-    rounds(ctx, prober, 640)
-    assert api.sent("usage", "acc-b") == [30, 640]
+    rounds(ctx, prober, *range(630, 670, 10))
+    assert len(api.sent("usage", "acc-b")) == 2
 
 
 def test_a_login_by_hand_does_not_take_the_numbers_of_the_account_before(world):

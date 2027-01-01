@@ -147,12 +147,12 @@ def test_an_idle_account_its_organization_refuses_fails_and_comes_back_once_its_
     assert (dead["by"], dead["reason"]) == ("probe", ORG_403_TEXT)
     assert cr.next_available(ctx, "a@x.com") is None
 
+    rounds(ctx, prober, 40)
     api.answers["acc-b"] = {"profile": SEAT_B, "usage": USAGE}
-    retry = 30 + cr.IDLE_EVERY
-    rounds(ctx, prober, retry, retry + 10, retry + 20)
+    rounds(ctx, prober, *range(50, 360, 10))
 
-    assert api.sent("profile", "acc-b") == [20, retry + 10]
-    assert api.sent("usage", "acc-b") == [30, retry + 20]
+    assert api.sent("profile", "acc-b") == [20, 40, 340]
+    assert api.sent("usage", "acc-b") == [30, 330, 350]
     assert "b@x.com" not in cr.load_state(ctx)["dead"]
     assert cr.next_available(ctx, "a@x.com") == "b@x.com"
     assert "account_recovered email=b@x.com" in ctx.out.getvalue()
@@ -205,16 +205,16 @@ def test_a_refusal_on_the_live_account_moves_its_config_dir_on_the_next_tick(wor
     assert [(e, tok) for e, tok, _ in api.calls] == [("profile", "acc-a"), ("usage", "acc-a")]
 
 
-def test_an_idle_account_is_read_again_only_after_its_reset_passes_or_after_30_minutes(world):
-    ctx, _, prober, api = reading_world(world, b=(NO_SEAT, usage(("session", 80, NOW + 1200), ("weekly_all", 30, NOW + 86400))))
+def test_an_idle_account_is_read_again_every_5_minutes_with_its_seat_and_just_after_a_reset(world):
+    ctx, _, prober, api = reading_world(world, b=(NO_SEAT, usage(("session", 80, NOW + 1100), ("weekly_all", 30, NOW + 86400))))
     idle(ctx)
 
-    rounds(ctx, prober, 0, 10, 20, 30, 1259, 1260, 1809, 1810, 3059, 3060)
+    rounds(ctx, prober, *range(0, 1600, 10))
 
-    assert api.sent("usage", "acc-b") == [30, 1260, 3060]
-    assert api.sent("usage", "acc-a") == [10, 1810]
-    assert api.sent("profile", "acc-a") == [0]
-    assert api.sent("profile", "acc-b") == [20]
+    assert api.sent("usage", "acc-b") == [30, 330, 630, 930, 1160, 1460]
+    assert api.sent("usage", "acc-a") == [10, 310, 610, 910, 1210, 1510]
+    assert api.sent("profile", "acc-a") == [0, 300, 600, 900, 1200, 1500]
+    assert api.sent("profile", "acc-b") == [20, 320, 620, 920, 1220, 1520]
 
 
 def test_the_live_account_takes_a_fresh_statusline_cache_instead_of_a_request_and_ignores_one_older_than_the_switch(world):
@@ -233,7 +233,7 @@ def test_the_live_account_takes_a_fresh_statusline_cache_instead_of_a_request_an
     st["switched_at"][str(cd)] = NOW + 50
     cr.save_state(ctx, st)
     statusline_cache(cd, NOW + 40, (99, NOW + 3000), (99, NOW + 86400), (99, NOW + 90000))
-    rounds(ctx, prober, 60, 349)
+    rounds(ctx, prober, *range(60, 350, 10))
 
     assert view_of(ctx, prober, "a@x.com")["limits"][0]["percent"] == 77
     assert api.sent("usage", "acc-a") == []
@@ -250,20 +250,21 @@ def test_a_429_waits_exactly_its_retry_after_keeps_the_last_numbers_and_shows_no
     cold_start(ctx, prober)
     api.answers["acc-a"]["usage"] = http_error(429, {"error": {"type": "rate_limit_error"}}, {"Retry-After": "1639"})
 
-    rounds(ctx, prober, 1810)
+    rounds(ctx, prober, 300, 310)
 
-    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 1810 + 1639
+    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 310 + 1639
     a = view_of(ctx, prober, "a@x.com")
     assert (a["seat"], a["read_at"], a["limits"][0]["percent"], a["read_note"]) == ("team_tier_1", NOW + 10, 42, "HTTP 429")
     assert "error" not in json.dumps(a)
     assert "a@x.com" not in cr.load_state(ctx)["dead"]
     assert "account_unreadable email=a@x.com reason=HTTP 429" in ctx.out.getvalue()
 
-    rounds(ctx, prober, 1830, 1810 + 1638)
-    assert api.sent("usage", "acc-a") == [10, 1810]
+    rounds(ctx, prober, *range(320, 1940, 10), 1948)
+    assert api.sent("usage", "acc-a") == [10, 310]
+    assert api.sent("profile", "acc-a") == [0, 300, 600, 900, 1200, 1500, 1800]
 
-    rounds(ctx, prober, 1810 + 1639)
-    assert api.sent("usage", "acc-a") == [10, 1810, 1810 + 1639]
+    rounds(ctx, prober, 1949)
+    assert api.sent("usage", "acc-a") == [10, 310, 1949]
 
 
 def test_a_429_with_retry_after_0_backs_off_instead_of_asking_again_at_once(world):
@@ -272,11 +273,11 @@ def test_a_429_with_retry_after_0_backs_off_instead_of_asking_again_at_once(worl
     cold_start(ctx, prober)
     api.answers["acc-a"]["usage"] = http_error(429, {"error": {"type": "rate_limit_error"}}, {"Retry-After": "0"})
 
-    rounds(ctx, prober, 1810)
-    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 1810 + cr.BACKOFF_MIN
+    rounds(ctx, prober, 300, 310)
+    assert prober.snapshot()["a@x.com"]["retry"] == NOW + 310 + cr.BACKOFF_MIN
 
-    rounds(ctx, prober, 1820, 1810 + cr.BACKOFF_MIN - 1)
-    assert api.sent("usage", "acc-a") == [10, 1810]
+    rounds(ctx, prober, *range(320, 600, 10), 310 + cr.BACKOFF_MIN - 1)
+    assert api.sent("usage", "acc-a") == [10, 310]
 
 
 def test_readings_survive_a_restart_and_a_cold_start_sends_at_most_one_request_per_10_seconds(world):
@@ -322,6 +323,22 @@ def test_a_probe_failed_account_with_a_seat_recovers_although_usage_answers_429(
 
     assert "b@x.com" not in cr.load_state(ctx)["dead"]
     assert "account_recovered email=b@x.com" in ctx.out.getvalue()
+
+
+def test_a_licence_given_back_during_the_wait_of_a_rate_limit_is_seen_within_5_minutes(world):
+    ctx, _, prober, api = reading_world(world, b=(SEAT_B, http_error(429, {}, {"Retry-After": "3600"})))
+    cold_start(ctx, prober)
+    api.answers["acc-b"]["profile"] = NO_SEAT
+    at(ctx, 100)
+    cr._mark_dead(ctx, "b@x.com", "Claude Code can't use your Claude subscription", by="probe")
+    rounds(ctx, prober, *range(110, 360, 10))
+    assert view_of(ctx, prober, "b@x.com")["state"] == "failed"
+
+    api.answers["acc-b"]["profile"] = SEAT_B
+    rounds(ctx, prober, *range(360, 660, 10))
+
+    assert cr.next_available(ctx, "a@x.com") == "b@x.com"
+    assert api.sent("usage", "acc-b") == [30]
 
 
 def test_an_expired_token_is_not_sent(world):
