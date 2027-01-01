@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -121,6 +122,7 @@ class Rotation(NamedTuple):
     stopped_until: Optional[float]
     failed: tuple
     sessions: tuple
+    refreshing: bool = False
 
 
 class Cell(NamedTuple):
@@ -252,7 +254,8 @@ def rotation(doc: dict) -> Rotation:
         accounts=tuple(account(a) for a in usable),
         stopped_until=None if serving or not waits else min(waits),
         failed=tuple(Failed(account(a), a["failed"]["reason"], a["failed"]["retry"]) for a in failed),
-        sessions=tuple(Session(s["title"], s["status"]) for d in doc["dirs"] for s in d["sessions"]))
+        sessions=tuple(Session(s["title"], s["status"]) for d in doc["dirs"] for s in d["sessions"]),
+        refreshing=doc["refreshing"])
 
 
 def level(value: float, levels: tuple) -> str:
@@ -657,6 +660,16 @@ def run(url: str, layout_path: Path) -> int:
                 body = None
             GLib.idle_add(self.answered, body)
 
+        def refresh(self) -> None:
+            """Runs in its own thread: asks the watcher to read every account and rotate if another is available."""
+            ask = urllib.request.Request(urllib.parse.urljoin(url, "/api/refresh"), data=b"", method="POST",
+                                         headers={"X-Claude-Rotate": "1"})
+            try:
+                urllib.request.urlopen(ask, timeout=ACCOUNTS_TIMEOUT_MS / 1000).close()
+            except OSError as e:
+                print(f"refresh failed: {e}", file=sys.stderr)
+            GLib.idle_add(lambda: self.ask() and GLib.SOURCE_REMOVE)
+
         def answered(self, body: Optional[bytes]) -> bool:
             self.asking = False
             self.rotation = None if body is None else rotation(json.loads(body))
@@ -678,6 +691,8 @@ def run(url: str, layout_path: Path) -> int:
                 self.rows = panel(self.reading, self.rotation, time.time(), self.saved.mode)
                 widest = max(self.width_of("".join(c.text for c in row)) for row in self.rows
                              if not isinstance(row, Rule))
+                column, label = next((r.labels[-1] for r in self.rows if isinstance(r, Rule) and r.labels), (0, ""))
+                widest = max(widest, math.ceil((column + len(label)) * self.char) + 3 * knob + 20)
                 if self.saved.mode == "expanded":
                     widest = max(widest, math.ceil(WIDE * self.char))
                 self.size = (2 * pad + widest, 2 * pad + self.high * len(self.rows))
@@ -705,12 +720,12 @@ def run(url: str, layout_path: Path) -> int:
             return self.settling > 0
 
         def controls(self, wide: int) -> dict:
-            """Where (x, y) the toggle and the collapse button are: at the right end of the first Rule row."""
+            """Where (x, y) the refresh, toggle and collapse buttons are: at the right end of the first Rule row."""
             first = next((i for i, row in enumerate(self.rows) if isinstance(row, Rule)), None)
             if first is None:
                 return {}
             y, right = pad + first * self.high + (self.high - knob) // 2, wide - pad
-            return {"toggle": (right - 2 * knob - 4, y), "collapse": (right - knob, y)}
+            return {"refresh": (right - 3 * knob - 8, y), "toggle": (right - 2 * knob - 4, y), "collapse": (right - knob, y)}
 
         def button_at(self, x: float, y: float) -> Optional[str]:
             return next((name for name, (left, top) in self.buttons.items()
@@ -749,6 +764,9 @@ def run(url: str, layout_path: Path) -> int:
             self.held, self.moving = None, False
             if moving:
                 self.keep(self.saved._replace(spot=dock(*self.at, self.size, self.area)))
+            elif button == "refresh":
+                if button == self.button_at(event.x, event.y):
+                    threading.Thread(target=self.refresh, daemon=True).start()
             elif button == self.button_at(event.x, event.y) and after(self.saved.mode, button) != self.saved.mode:
                 self.keep(self.saved._replace(mode=after(self.saved.mode, button)))
 
@@ -773,7 +791,7 @@ def run(url: str, layout_path: Path) -> int:
             for i, row in enumerate(self.rows):
                 y = pad + i * self.high
                 if isinstance(row, Rule):
-                    self.paint_rule(cr, row, y, self.size[0] - pad if ruled else self.buttons["toggle"][0] - 6)
+                    self.paint_rule(cr, row, y, self.size[0] - pad if ruled else self.buttons["refresh"][0] - 6)
                     ruled = True
                     continue
                 x = pad
@@ -814,12 +832,22 @@ def run(url: str, layout_path: Path) -> int:
             line(x, end)
 
         def paint_buttons(self, cr) -> None:
-            """The toggle is an outline square, smaller when a click on it shrinks the panel; the collapse is a low
+            """The refresh is a round arrow, blue while the watcher looks for an account to rotate to; the toggle is an outline square, smaller when a click on it shrinks the panel; the collapse is a low
             bar."""
             cr.set_line_width(1.4)
             for name, (x, y) in self.buttons.items():
-                ink(cr, tones["fg" if self.hover == name else "mute"])
-                if name == "collapse":
+                busy = name == "refresh" and self.rotation is not None and self.rotation.refreshing
+                ink(cr, tones["live" if busy else "fg" if self.hover == name else "mute"])
+                if name == "refresh":
+                    middle, tip = knob / 2, -math.pi / 4
+                    cr.new_sub_path()
+                    cr.arc(x + middle, y + middle, 4, 0.2 * math.pi, 2 * math.pi + tip)
+                    cr.stroke()
+                    px, py = x + middle + 4 * math.cos(tip), y + middle + 4 * math.sin(tip)
+                    cr.move_to(px + 1.5, py - 3)
+                    cr.line_to(px + 1.5, py + 1.5)
+                    cr.line_to(px - 3, py + 1.5)
+                elif name == "collapse":
                     cr.move_to(x + 3, y + knob - 4)
                     cr.line_to(x + knob - 4, y + knob - 4)
                 else:

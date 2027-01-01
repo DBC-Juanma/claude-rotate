@@ -35,6 +35,7 @@ REFUSED = "HTTP 403 oauth_not_allowed_for_organization: OAuth authentication is 
 SCREEN = (0, 0, 2560, 1440)
 ACCOUNTS = {
     "now": NOW,
+    "refreshing": False,
     "accounts": [
         {"email": "a@x.com", "state": "failed", "limited_until": None,
          "limits": [{"kind": "session", "percent": 0, "resets_at": NOW - 60}, {"kind": "weekly_all", "percent": 100, "resets_at": NOW + 30000}],

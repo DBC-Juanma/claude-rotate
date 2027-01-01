@@ -337,7 +337,7 @@ def test_an_expired_token_is_not_sent(world):
 def test_the_accounts_are_served_as_json_on_localhost_only_and_there_is_no_page(world):
     ctx, _, prober, _ = reading_world(world)
     cold_start(ctx, prober)
-    server = cr.serve_accounts(ctx, prober, 0)
+    server = cr.serve_accounts(ctx, prober, cr.Rotator(ctx), 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host, port = server.server_address
     try:

@@ -237,6 +237,8 @@ A reader thread reads an account only when a value can have changed, with the li
 
 The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for_organization`, an account without a seat) marks the account failed (`account_dead by=probe`), so it is skipped, and a config dir on it moves to the next account on the next tick. It is put back (`account_recovered`) once its profile shows a seat (`seat_tier` other than `unassigned`) and usage does not refuse it; a 429 on usage does not hold it back. A failure the reader did not find, such as an expired refresh token, is not cleared this way.
 
+`POST /api/refresh` with the header `X-Claude-Rotate` (any value) reads every account now and rotates if another is available. The header keeps a web page open in your browser from sending it. `refreshing` in the reading is true while that rotation is pending.
+
 ### The on-screen panel (optional)
 
 `claude_rotate_overlay.py` is a separate program that draws a small panel on the screen, above every other window, fullscreen ones included. It has three sizes and can be dragged anywhere, like a picture-in-picture window.
@@ -245,7 +247,7 @@ The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for
 
 ```
 CPU  7 RAM 79 SWP 54 GPU  1 IO  0
-───────── 5h ──────── week ──  ▢ ▁
+───────── 5h ──────── week ─  ↻ ▢ ▁
 ● social  46% 03:09   56% sa 23:59
 × amv     99% 01:10   61% 23:00
 ○ pm     100% 01:39   27% sa 12:59
@@ -286,7 +288,7 @@ node ×9                   4.0%    chrome ×31               6.1 GB
 
 **Collapsed** is a dot of 24 pixels that leaves the screen free. It is blue while all is well, amber or red when a number of the normal row is, and red when no account serves or the watcher does not answer.
 
-The two buttons at the right of the first separator change the size: the square toggles normal and expanded, the bar collapses. A click on the collapsed dot returns to normal. Dragging from any other point moves the panel, collapsed too; it stays where it is dropped and never leaves the screen. When the size changes, the corner of the panel nearest to the screen's edge stays in place, so it grows inwards. Size and position are kept in `overlay.json` in claude-rotate's [state directory](#configuration-and-state-files) (`--layout PATH` for another file) and survive a restart. A click on the panel is taken by the panel: it does not reach the window under it.
+Three buttons sit at the right of the first separator. The round arrow refreshes: the watcher reads every account again, the failed ones first, and moves to the next available account even when the current one still has quota. With none available it keeps looking for 2 minutes, and the arrow stays blue meanwhile; this is the button to press after moving a licence to another account. The requests still go out one every 10 seconds, and an account the usage endpoint rate-limited (429) still waits its time. The other two change the size: the square toggles normal and expanded, the bar collapses. A click on the collapsed dot returns to normal. Dragging from any other point moves the panel, collapsed too; it stays where it is dropped and never leaves the screen. When the size changes, the corner of the panel nearest to the screen's edge stays in place, so it grows inwards. Size and position are kept in `overlay.json` in claude-rotate's [state directory](#configuration-and-state-files) (`--layout PATH` for another file) and survive a restart. A click on the panel is taken by the panel: it does not reach the window under it.
 
 Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds (`--url` for another address), and the panel says `claude-rotate not responding` while that does not answer.
 
@@ -531,7 +533,7 @@ State lives in `$XDG_CONFIG_HOME/claude-rotate` (default `~/.config/claude-rotat
 |---|---|
 | `config.json` | `config_dirs`: the config dirs to watch; `order`: the rotation order of enrolled emails |
 | `accounts/<email>.json` | the vault: tokens (`claudeAiOauth`) and account info (`oauthAccount`) per account |
-| `state.json` | `limited` (limited-until times), `dead` (failed accounts; `by=probe` when the accounts reader failed it), `renewed` (last renewal), `switched_at`, `guards` (120-second post-switch guards) |
+| `state.json` | `limited` (limited-until times), `dead` (failed accounts; `by=probe` when the accounts reader failed it), `renewed` (last renewal), `switched_at`, `on` (the account last seen on each config dir), `guards` (120-second post-switch guards) |
 | `readings.json` | the accounts reader's last reading per account: seat, limits, when read, last error, next try |
 | `overlay.json` | the [on-screen panel](#the-on-screen-panel-optional)'s size (`collapsed`, `normal`, `expanded`) and position: a screen corner and the margins from it |
 | `lock` | inter-process lock shared by the watcher and the commands |
@@ -573,7 +575,9 @@ Each line is `YYYY-MM-DD HH:MM:SS <event> key=value ...`.
 | `watch_start` | the watcher started |
 | `accounts_api` | the accounts reading is served at this address |
 | `enroll` | an account was stored in the vault |
-| `switch` | a config dir moved to another account (`reason=limit` or `use`) |
+| `switch` | a config dir moved to another account (`reason=limit`, `use` or `refresh`, the panel's button) |
+| `login_by_hand` | a `/login` in a session moved a config dir to another account; it counts as a switch |
+| `refresh_no_account` | the refresh button found no available account in 2 minutes |
 | `limit_hit` | a usage limit was found; `fallback=5h` when it had no reset time |
 | `limit_inflight_ignored` | limit errors within 90 s after a switch were ignored |
 | `all_limited` | no account is available; shows the earliest reset |

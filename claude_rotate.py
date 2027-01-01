@@ -38,6 +38,8 @@ TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 LIMIT_ERROR = "usage_limit_reached"
 AUTH_ERROR = "authentication_failed"
+REFRESH_WAIT = 120
+REFRESH_HEADER = "X-Claude-Rotate"
 REFUSED_STATUSES = (401, 403)
 CONTINUE_TEXT = ("Account rotated (claude-rotate). The rotation is not a new task and "
                  "needs no status report. If this session published artifacts, republish each from its local file so it "
@@ -347,6 +349,7 @@ def load_state(ctx: Ctx) -> dict:
     st.setdefault("limited", {})
     st.setdefault("guards", {})
     st.setdefault("switched_at", {})
+    st.setdefault("on", {})
     st.setdefault("dead", {})
     st.setdefault("renewed", {})
     return st
@@ -478,6 +481,7 @@ def switch(ctx: Ctx, cd: str, target: str, reason: str = "use") -> None:
         st = load_state(ctx)
         st["guards"][cd] = {"target": target, "prev": prev, "until": ctx.now() + GUARD_SECONDS}
         st["switched_at"][cd] = ctx.now()
+        st["on"][cd] = target
         save_state(ctx, st)
         ctx.log("switch", reason=reason, config_dir=cd, **{"from": prev, "to": target})
 
@@ -912,6 +916,8 @@ class Rotator:
         self.offsets: dict = {}
         self.baselined: set = set()
         self.waiting: dict = {}
+        self.bell = threading.Event()
+        self.forced: dict = {}
         self.woken: set = set()
         self.rc_sent: dict = {}
         self.rc_restarted: dict = {}
@@ -1399,7 +1405,44 @@ class Rotator:
         ctx.tmux_send(p, ["Enter"])
         ctx.log("rc_restarted", config_dir=cd, pane=p.pane, session=info["sessionId"])
 
-    def rotate(self, cd: str) -> bool:
+    def ask(self) -> None:
+        """Ask, from any thread, for every config dir to move to the next available account now, or as soon as one is
+        within REFRESH_WAIT."""
+        self.bell.set()
+
+    def refreshing(self) -> bool:
+        return self.bell.is_set() or bool(self.forced)
+
+    def force(self, cd: str) -> bool:
+        """Carry out an asked rotation of cd once another account is available; whether cd switched."""
+        until = self.forced.get(cd)
+        if until is None:
+            return False
+        if self.ctx.now() > until:
+            del self.forced[cd]
+            self.ctx.log("refresh_no_account", config_dir=cd)
+            return False
+        if not next_available(self.ctx, current_email(cd)) or not self.rotate(cd, reason="refresh"):
+            return False
+        del self.forced[cd]
+        return True
+
+    def note_login(self, cd: str) -> None:
+        """Record a login made by hand in cd as a switch, so what the previous account left behind (its limit errors,
+        its usage cache) is not taken for the new account's."""
+        ctx = self.ctx
+        with ctx.lock():
+            st, cur = load_state(ctx), current_email(cd)
+            prev = st["on"].get(cd)
+            if not cur or cur == prev:
+                return
+            st["on"][cd] = cur
+            if prev:
+                st["switched_at"][cd] = ctx.now()
+                ctx.log("login_by_hand", config_dir=cd, **{"from": prev, "to": cur})
+            save_state(ctx, st)
+
+    def rotate(self, cd: str, reason: str = "limit") -> bool:
         """Switch cd to the next available account and wake its sessions."""
         ctx = self.ctx
         with ctx.lock():
@@ -1415,7 +1458,7 @@ class Rotator:
                     ctx.log("all_limited", config_dir=cd, earliest_reset=reset)
                 return False
             self.waiting.pop(cd, None)
-            switch(ctx, cd, nxt, reason="limit")
+            switch(ctx, cd, nxt, reason=reason)
         for p in ctx.list_procs():
             if os.path.normpath(p.config_dir) != os.path.normpath(cd) or not p.pane:
                 continue
@@ -1528,16 +1571,20 @@ class Rotator:
 
     def tick(self) -> None:
         cfg = load_config(self.ctx)
+        if self.bell.is_set():
+            self.forced = {cd: self.ctx.now() + REFRESH_WAIT for cd in cfg["config_dirs"]}
+            self.bell.clear()
         for cd in cfg["config_dirs"]:
             if not Path(cd).is_dir():
                 continue
             self.reconcile(cd)
+            self.note_login(cd)
             hits = self.scan_limits(cd) + self.unread.pop(cd, [])
             if self.drop_dead_live(cd):
                 continue
             if hits:
                 self.on_limit(cd, hits)
-            else:
+            elif not self.force(cd):
                 self.recover(cd)
             self.wake(cd)
             self.dismiss_rc_dialogs(cd)
@@ -1551,8 +1598,8 @@ class Rotator:
         self.ctx.log("watch_start", interval=interval)
         while True:
             self.tick()
-            guarded = bool(load_state(self.ctx)["guards"])
-            self.ctx.sleep(min(interval, GUARD_STEP) if guarded else interval)
+            soon = self.forced or load_state(self.ctx)["guards"]
+            self.bell.wait(min(interval, GUARD_STEP) if soon else interval)
 
 
 def fmt_ts(ts: float) -> str:
@@ -1702,6 +1749,28 @@ class Prober:
         self.readings: dict = {e: {**BLANK_READING, **r} for e, r in load_readings(ctx).items()}
         self.guard = threading.Lock()
         self.asked = float("-inf")
+        self.wanted = threading.Event()
+        self.refreshed = float("-inf")
+        self.on: dict = {}
+        self.since: dict = {}
+
+    def refresh(self) -> None:
+        """Ask, from any thread, for every account to be read again now."""
+        self.wanted.set()
+
+    def make_due(self, emails: list) -> None:
+        """Make every account due a read now: a failed one its seat first, which puts it back if it has one again. Only
+        a rate limit (429) still waits its time. An expired login is left to a new login."""
+        ctx, now = self.ctx, self.ctx.now()
+        with ctx.lock():
+            st = load_state(ctx)
+            for dead in st["dead"].values():
+                if not dead.get("login"):
+                    dead["by"] = "probe"
+            save_state(ctx, st)
+        for email in emails:
+            limited = (self.reading(email)["error"] or "").startswith("HTTP 429")
+            self.note(email, next=now, asked_at=None, **({} if limited else {"retry": None, "backoff": None}))
 
     def snapshot(self) -> dict:
         with self.guard:
@@ -1727,6 +1796,17 @@ class Prober:
                 if email:
                     on.setdefault(email, cd)
             emails = list(dict.fromkeys(cfg["order"] + [s["email"] for s in list_slots(ctx)]))
+        for email, cd in on.items():
+            if self.on.get(cd, email) != email:
+                self.since[cd] = ctx.now()
+            self.on[cd] = email
+        if self.wanted.is_set():
+            self.wanted.clear()
+            self.make_due(emails)
+            st = load_state(ctx)
+            self.refreshed = ctx.now()
+        if ctx.now() <= self.refreshed + REFRESH_WAIT:
+            emails.sort(key=lambda e: not is_dead(st, e))
         for email in emails:
             endpoint = self.due(email, on.get(email), st)
             if endpoint is None:
@@ -1748,7 +1828,7 @@ class Prober:
         elif cd and r["live"] != cd:
             self.note(email, live=cd)
         r = self.reading(email)
-        switched = st["switched_at"].get(cd, 0) if cd else 0
+        switched = max(st["switched_at"].get(cd, 0), self.since.get(cd, 0)) if cd else 0
         cached = bool(cd) and self.take_cache(email, cd, switched, now)
         if r["refused_token"] and self.new_token(email, r["refused_token"]):
             self.note(email, refused_token=None, retry=None, backoff=None, next=now, asked_at=None)
@@ -1898,9 +1978,10 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
     return {"now": now, "accounts": accounts, "dirs": view_dirs}
 
 
-def serve_accounts(ctx: Ctx, prober: Prober, port: int) -> http.server.ThreadingHTTPServer:
-    """An HTTP server on 127.0.0.1:port (not started) serving the accounts view as JSON at /api/accounts.
-    ctx is only read: request threads never take its lock."""
+def serve_accounts(ctx: Ctx, prober: Prober, rotator: Rotator, port: int) -> http.server.ThreadingHTTPServer:
+    """An HTTP server on 127.0.0.1:port (not started) serving the accounts view as JSON at /api/accounts, and taking
+    POST /api/refresh: read every account now and rotate if another is available. That one needs the REFRESH_HEADER,
+    which a web page open in a browser cannot send here. ctx is only read: request threads never take its lock."""
     titles: dict = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -1908,13 +1989,27 @@ def serve_accounts(ctx: Ctx, prober: Prober, port: int) -> http.server.Threading
             if self.path != "/api/accounts":
                 self.send_error(404)
                 return
-            body = json.dumps(accounts_view(ctx, prober.snapshot(), titles)).encode()
+            view = {**accounts_view(ctx, prober.snapshot(), titles), "refreshing": rotator.refreshing()}
+            body = json.dumps(view).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path != "/api/refresh":
+                self.send_error(404)
+                return
+            if REFRESH_HEADER not in self.headers:
+                self.send_error(403)
+                return
+            prober.refresh()
+            rotator.ask()
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def log_message(self, format, *args):
             pass
@@ -1969,10 +2064,10 @@ def main(argv=None) -> None:
         name_process("claude-rotate")
         threading.excepthook = exit_on_thread_error
         prober = Prober(Ctx(root=ctx.root))
-        server = serve_accounts(Ctx(root=ctx.root), prober, a.port)
+        rotator = Rotator(ctx)
+        server = serve_accounts(Ctx(root=ctx.root), prober, rotator, a.port)
         threading.Thread(target=prober.run, name="prober", daemon=True).start()
         threading.Thread(target=server.serve_forever, name="accounts-api", daemon=True).start()
-        rotator = Rotator(ctx)
         ctx.log("accounts_api", url=f"http://127.0.0.1:{server.server_address[1]}/api/accounts")
         rotator.run(a.interval)
 
