@@ -38,7 +38,7 @@ ACCOUNTS = {
     "accounts": [
         {"email": "a@x.com", "state": "failed", "limited_until": None,
          "limits": [{"kind": "session", "percent": 0, "resets_at": NOW - 60}, {"kind": "weekly_all", "percent": 100, "resets_at": NOW + 30000}],
-         "failed": {"since": NOW - 3600, "reason": REFUSED, "retry": NOW + 1200}, "token_expires": NOW + 3000, "read_at": NOW - 4000},
+         "failed": {"since": NOW - 3600, "reason": REFUSED, "login": False, "retry": NOW + 1200}, "token_expires": NOW + 3000, "read_at": NOW - 4000},
         {"email": "b@x.com", "state": "active", "limited_until": None, "failed": None, "token_expires": NOW + 7200, "read_at": NOW - 190,
          "limits": [{"kind": "session", "percent": 40, "resets_at": RESET_5H},
                     {"kind": "weekly_all", "percent": 55, "resets_at": NOW + 4 * 86400},
@@ -145,7 +145,7 @@ def test_panel_has_the_machine_a_rule_with_the_column_names_and_one_row_per_acco
     assert rows[0] == (ov.Cell("CPU", "mute"), ov.Cell(" 59", "fg", 59), ov.Cell(" RAM", "mute"), ov.Cell(" 86", "warn", 86),
                        ov.Cell(" SWP", "mute"), ov.Cell(" 59", "fg", 59), ov.Cell(" GPU", "mute"), ov.Cell("  1", "fg", 1),
                        ov.Cell(" IO", "mute"), ov.Cell("  3", "fg", 3))
-    assert rows[2] == (ov.Cell("● ", "live"), ov.Cell("b ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
+    assert rows[2] == (ov.Cell("● ", "ok"), ov.Cell("b ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
                        ov.Cell(" 55%", "fg", 55), ov.Cell(" sá 15:53", "mute"))
     assert rows[3][:3] == (ov.Cell("○ ", "mute"), ov.Cell("c ", "mute"), ov.Cell("100%", "bad", 100))
     assert rows[5] == (ov.Cell("× ", "bad"), ov.Cell("a ", "mute"), ov.Cell("  0%", "fg", 0), ov.Cell(" –      ", "mute"),
@@ -157,13 +157,19 @@ def test_panel_marks_what_is_full_and_a_memory_stall():
     assert (row[1], row[3], row[9]) == (ov.Cell(" 93", "bad", 93), ov.Cell(" 86", "bad", 86), ov.Cell(" 38", "bad", 38))
 
 
+def test_an_account_whose_login_expired_has_an_amber_mark_instead_of_the_failed_cross():
+    doc = accounts(a={"failed": {"since": NOW - 3600, "reason": "invalid_grant", "login": True, "retry": NOW + 1200}})
+    rows = ov.panel(sample(), ov.rotation(doc), NOW)
+    assert rows[5][:3] == (ov.Cell("! ", "warn"), ov.Cell("a ", "warn"), ov.Cell("  0%", "fg", 0))
+
+
 def test_panel_before_the_first_gpu_reading():
     assert ov.panel(sample(gpu=None), None, NOW)[0][7] == ov.Cell("  …", "fg")
 
 
-def test_panel_gives_a_free_account_a_green_dot_and_an_account_never_read_dashes():
+def test_panel_gives_a_free_account_a_blue_dot_and_an_account_never_read_dashes():
     rows = ov.panel(sample(), ov.rotation(accounts(c={"state": "available", "limited_until": None, "limits": None})), NOW)
-    assert rows[3] == (ov.Cell("● ", "ok"), ov.Cell("c ", "fg"), ov.Cell("   –", "mute"), ov.Cell(" –      ", "mute"),
+    assert rows[3] == (ov.Cell("● ", "live"), ov.Cell("c ", "fg"), ov.Cell("   –", "mute"), ov.Cell(" –      ", "mute"),
                        ov.Cell("   –", "mute"), ov.Cell(" –", "mute"))
 
 
@@ -231,6 +237,12 @@ def test_dropping_the_window_docks_it_to_the_nearest_screen_corner():
     assert ov.dock(2020, 150, (265, 150), (1920, 100, 2560, 1440)) == ov.Spot("top-left", 100, 50)
     for x, y in ((0, 0), (1147, 644), (1148, 645), (2295, 1290), (700, 900)):
         assert ov.place(ov.dock(x, y, (265, 150), SCREEN), (265, 150), SCREEN) == (x, y)
+
+
+def test_a_window_is_measured_from_the_corner_asked_for_even_when_another_is_nearer():
+    assert ov.spot_at("top-right", 100, 1000, (265, 150), SCREEN) == ov.Spot("top-right", 2195, 1000)
+    assert ov.spot_at("bottom-left", 2279, 50, (265, 150), SCREEN) == ov.Spot("bottom-left", 2279, 1240)
+    assert ov.spot_at("top-left", 2020, 150, (265, 150), (1920, 100, 2560, 1440)) == ov.Spot("top-left", 100, 50)
 
 
 def test_a_click_with_a_little_jitter_is_not_a_drag():
@@ -394,7 +406,7 @@ def test_the_expanded_panel_has_the_machine_the_heaviest_processes_the_accounts_
     assert rows[1] == (ov.Cell("CPU  ", "mute"), ov.Cell(" 59%", "fg", 59), ov.Cell("  67°C", "fg"), ov.Cell("  carga ", "mute"),
                        ov.Cell("10.8 11.1 13.3", "fg"))
     assert rows[2][:2] == (ov.Cell("RAM  ", "mute"), ov.Cell(" 86%", "warn", 86))
-    assert rows[11] == (ov.Cell("● ", "live"), ov.Cell("b        ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
+    assert rows[11] == (ov.Cell("● ", "ok"), ov.Cell("b        ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
                         ov.Cell(" 55%", "fg", 55), ov.Cell(" sá 15:53  ", "mute"), ov.Cell(" 27%", "fg", 27),
                         ov.Cell("    17:53   3 min", "mute"))
     assert rows[14][:2] == (ov.Cell("× ", "bad"), ov.Cell("a        ", "mute"))
@@ -430,10 +442,12 @@ def test_the_expanded_panel_on_the_first_pass_over_the_processes_has_the_ram_lis
 
 
 def test_the_expanded_panel_with_every_account_limited_and_no_session():
-    doc = accounts(b={"limited_until": NOW + 9000}, a={"failed": {"since": NOW, "reason": "refresh token expired", "retry": None}})
+    doc = accounts(b={"limited_until": NOW + 9000},
+                   a={"failed": {"since": NOW, "reason": "invalid_grant", "login": True, "retry": None}})
     doc["dirs"] = []
     rows = ov.panel(sample(), ov.rotation(doc), NOW, "expanded")
-    assert rows[-2:] == [(ov.Cell("  ", "mute"), ov.Cell("refresh token expired", "mute")),
+    assert rows[-3][:2] == (ov.Cell("! ", "warn"), ov.Cell("a        ", "warn"))
+    assert rows[-2:] == [(ov.Cell("  ", "mute"), ov.Cell("login caducado: invalid_grant", "mute")),
                          (ov.Cell("SIN CUENTA hasta 16:53", "bad"),)]
 
 

@@ -130,7 +130,7 @@ def test_the_view_shows_limits_seat_failures_and_the_active_dir_sessions_without
     assert (a["read_at"], a["read_note"], a["token_expires"]) == (NOW + 10, None, NOW + 3600)
     assert (b["email"], b["state"], b["active_on"], b["seat"], b["limits"], b["read_at"], b["read_note"]) == (
         "b@x.com", "failed", [], "unassigned", None, None, None)
-    assert b["failed"] == {"since": NOW + 30, "reason": ORG_403_TEXT, "retry": NOW + 30 + cr.IDLE_EVERY}
+    assert b["failed"] == {"since": NOW + 30, "reason": ORG_403_TEXT, "login": False, "retry": NOW + 30 + cr.IDLE_EVERY}
     assert view["dirs"] == [{"dir": str(cd), "email": "a@x.com", "sessions": [
         {"pid": 1, "pane": "%1", "title": "Fix the login bug", "status": "idle"},
         {"pid": 2, "pane": "%2", "title": None, "status": None}]}]
@@ -156,6 +156,30 @@ def test_an_idle_account_its_organization_refuses_fails_and_comes_back_once_its_
     assert "b@x.com" not in cr.load_state(ctx)["dead"]
     assert cr.next_available(ctx, "a@x.com") == "b@x.com"
     assert "account_recovered email=b@x.com" in ctx.out.getvalue()
+
+
+def test_an_idle_account_refused_with_a_401_shows_its_login_expired(world):
+    revoked = {"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has been revoked."}}
+    ctx, _, prober, _ = reading_world(world, b=(http_error(401, revoked), USAGE))
+    idle(ctx)
+
+    cold_start(ctx, prober)
+
+    assert view_of(ctx, prober, "b@x.com")["failed"]["login"] is True
+    assert view_of(ctx, prober, "a@x.com")["failed"] is None
+
+
+def test_a_refresh_token_the_server_refuses_shows_the_login_expired(world):
+    ctx, _, _ = world
+    body = b'{"error": "invalid_grant", "error_description": "Invalid refresh token"}'
+
+    def refused(oauth, ms):
+        raise urllib.error.HTTPError(cr.TOKEN_URL, 400, "refused", email.message.Message(), io.BytesIO(body))
+    ctx.refresh_oauth = refused
+
+    assert cr.renew(ctx, "b@x.com") == "dead"
+    failed = next(a for a in cr.accounts_view(ctx, {})["accounts"] if a["email"] == "b@x.com")["failed"]
+    assert (failed["reason"], failed["login"]) == (body.decode(), True)
 
 
 def test_a_reading_that_works_does_not_clear_an_expired_refresh_token(world):

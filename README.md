@@ -225,8 +225,8 @@ CPU  7 RAM 79 SWP 54 GPU  1 IO  0
 ```
 
 - the machine, in percent: CPU, RAM and swap in use, GPU use (one `nvidia-smi` kept running, one line every 2 seconds) and IO, which is the share of the last 10 seconds some task waited on a disk (`/proc/pressure/io`);
-- one row per account that is not failed, in rotation order: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is blue on the account that is serving, green on a free one, a grey ring on a limited one and red on a serving one that is limited;
-- `×` names the failed accounts, and `SIN CUENTA hasta HH:MM` appears when every account is limited.
+- one row per account that is not failed, in rotation order: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
+- `×` names the failed accounts and an amber `!` the ones whose login expired (the refresh token was refused, the tokens are gone or the API answered 401), which only a new `claude-rotate login` and `enroll` bring back; and `SIN CUENTA hasta HH:MM` appears when every account is limited.
 
 **Expanded** shows much more, in four blocks:
 
@@ -261,7 +261,7 @@ The two buttons at the right of the first separator change the size: the square 
 
 Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds (`--url` for another address), and the panel says `claude-rotate no responde` while that does not answer.
 
-It needs the system Python with PyQt5 (`python3-pyqt5`), an NVIDIA GPU with `nvidia-smi`, and an X display: on a Wayland desktop it runs through XWayland, whose override-redirect windows are what stay on top (checked on COSMIC 1.0). For that reason it does not know where the desktop's own panels are: the first time it appears 16 pixels from the right edge and 72 from the bottom of the primary screen, and from then on where you drag it.
+It needs the system Python with GTK 3 and layer-shell (`sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1`), an NVIDIA GPU with `nvidia-smi`, and a Wayland desktop with `zwlr_layer_shell_v1` (checked on COSMIC; GNOME does not have it). It does not use XWayland. It is on the layer of the desktop's own panels: above every window, and hidden by a full-screen one such as a game. It does not avoid those panels: the first time it appears 16 pixels from the right edge and 72 from the bottom of the first monitor, and from then on where you drag it.
 
 ```bash
 install -Dm 755 claude-rotate/claude_rotate_overlay.py ~/.local/bin/claude-rotate-overlay

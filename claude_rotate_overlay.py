@@ -3,11 +3,14 @@
 and can be dragged anywhere on the screen."""
 import argparse
 import json
+import math
 import os
 import re
 import signal
 import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -26,8 +29,8 @@ MEMORY_STALL_LEVELS = (5, 10)
 IO_STALL_LEVELS = (15, 30)
 LEVELS = ("fg", "warn", "bad")
 DAYS = ("lu", "ma", "mi", "ju", "vi", "sá", "do")
-DOTS = {"active": ("● ", "live", "fg"), "stopped": ("● ", "bad", "bad"), "available": ("● ", "ok", "fg"),
-        "limited": ("○ ", "mute", "mute"), "failed": ("× ", "bad", "mute")}
+DOTS = {"active": ("● ", "ok", "fg"), "stopped": ("● ", "bad", "bad"), "available": ("● ", "live", "fg"),
+        "limited": ("○ ", "mute", "mute"), "failed": ("× ", "bad", "mute"), "expired": ("! ", "warn", "warn")}
 GPU_QUERY = ["--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits", "-l", "2"]
 CORNERS = ("bottom-right", "bottom-left", "top-right", "top-left")
 MODES = ("collapsed", "normal", "expanded")
@@ -227,10 +230,12 @@ def short(email: str) -> str:
 
 
 def account(a: dict) -> Account:
-    """One account of /api/accounts; a serving account whose limit is reached is "stopped"."""
+    """One account of /api/accounts; a serving account whose limit is reached is "stopped", a failed one whose login
+    expired is "expired"."""
     limits = {lim["kind"]: lim for lim in a["limits"] or []}
     session, weekly = limits.get("session", {}), limits.get("weekly_all", {})
-    state = "stopped" if a["state"] == "active" and a["limited_until"] else a["state"]
+    state = ("stopped" if a["state"] == "active" and a["limited_until"]
+             else "expired" if a["state"] == "failed" and a["failed"]["login"] else a["state"])
     return Account(short(a["email"]), state, session.get("percent"), session.get("resets_at"), weekly.get("percent"),
                    weekly.get("resets_at"), limits.get("weekly_scoped", {}).get("percent"), a["token_expires"], a["read_at"])
 
@@ -394,7 +399,7 @@ def account_rows(rot: Rotation, now: float, detail: bool) -> list:
         if detail:
             tail = f"  reint. {clock(f.retry)}" if f.retry else ""
             room = WIDE - 2 - len(tail)
-            reason = cut(f.reason, room)
+            reason = cut(f"login caducado: {f.reason}" if f.account.state == "expired" else f.reason, room)
             rows.append((Cell("  ", "mute"),)
                         + ((Cell(reason.ljust(room), "mute"), Cell(tail, "mute")) if tail else (Cell(reason, "mute"),)))
     return rows
@@ -442,12 +447,18 @@ def place(spot: Spot, size: tuple, screen: tuple) -> tuple:
     return inside(x, y, size, screen)
 
 
+def spot_at(corner: str, x: int, y: int, size: tuple, screen: tuple) -> Spot:
+    """The Spot of a window of size at (x, y) measured from corner of screen."""
+    (wide, high), (left, top, across, down) = size, screen
+    return Spot(corner, x - left if corner.endswith("left") else left + across - x - wide,
+                y - top if corner.startswith("top") else top + down - y - high)
+
+
 def dock(x: int, y: int, size: tuple, screen: tuple) -> Spot:
-    """The Spot of a window of size at (x, y): the corner of screen nearest to its centre and the margins from it."""
+    """The Spot of a window of size at (x, y) from the corner of screen nearest to its centre."""
     (wide, high), (left, top, across, down) = size, screen
     east, south = x + wide / 2 >= left + across / 2, y + high / 2 >= top + down / 2
-    return Spot(f"{'bottom' if south else 'top'}-{'right' if east else 'left'}",
-                left + across - x - wide if east else x - left, top + down - y - high if south else y - top)
+    return spot_at(f"{'bottom' if south else 'top'}-{'right' if east else 'left'}", x, y, size, screen)
 
 
 def dragged(start: tuple, now: tuple) -> bool:
@@ -528,220 +539,291 @@ class Meter:
 
 def run(url: str, layout_path: Path) -> int:
     """Show the panel until SIGINT or SIGTERM and return the exit code. Its size and spot are read from layout_path and
-    saved there when a button or a drag changes them. The window is an X11 override-redirect one (XWayland on a Wayland
-    desktop), which is what keeps it above every other window and means the desktop's own panels are not avoided."""
-    os.environ["QT_QPA_PLATFORM"] = "xcb"
-    from PyQt5.QtCore import QProcess, QRect, QRectF, Qt, QTimer, QUrl
-    from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-    from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
-    from PyQt5.QtWidgets import QApplication, QWidget
+    saved there when a button or a drag changes them. The window is a Wayland layer-shell surface on the top layer, the
+    one of the desktop's own panels: above every window and below a full-screen one."""
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("GtkLayerShell", "0.1")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gdk
+    Gdk.set_allowed_backends("wayland")
+    import cairo
+    from gi.repository import Gio, GLib, Gtk, GtkLayerShell, Pango, PangoCairo
 
     pad, dot, knob = 10, 24, 14
-    back, track = QColor(24, 24, 37, 240), QColor("#313244")
-    tones = {"fg": QColor("#cdd6f4"), "mute": QColor("#7f849c"), "live": QColor("#89b4fa"), "ok": QColor("#a6e3a1"),
-             "warn": QColor("#f9e2af"), "bad": QColor("#f38ba8")}
+    back, track = (24, 24, 37, 240), (49, 50, 68, 255)
+    tones = {"fg": (205, 214, 244, 255), "mute": (127, 132, 156, 255), "live": (137, 180, 250, 255),
+             "ok": (166, 227, 161, 255), "warn": (249, 226, 175, 255), "bad": (243, 139, 168, 255)}
+    loop, code = GLib.MainLoop(), [0]
 
-    class Panel(QWidget):
+    def stop(value: int) -> bool:
+        code[0] = value
+        loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    def crash(*error) -> None:
+        sys.__excepthook__(*error)
+        sys.stderr.flush()
+        os._exit(1)
+
+    def ink(cr, color: tuple) -> None:
+        cr.set_source_rgba(*(c / 255 for c in color))
+
+    def rounded(cr, x: float, y: float, wide: float, high: float, radius: float) -> None:
+        radius = min(radius, wide / 2, high / 2)
+        cr.new_sub_path()
+        for cx, cy, turn in ((x + wide - radius, y + radius, -1), (x + wide - radius, y + high - radius, 0),
+                             (x + radius, y + high - radius, 1), (x + radius, y + radius, 2)):
+            cr.arc(cx, cy, radius, turn * math.pi / 2, (turn + 1) * math.pi / 2)
+        cr.close_path()
+        cr.fill()
+
+    class Panel(Gtk.Window):
         def __init__(self):
             super().__init__()
-            self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.X11BypassWindowManagerHint | Qt.Tool)
-            self.setAttribute(Qt.WA_TranslucentBackground)
-            self.setMouseTracking(True)
-            self.font = QFont("monospace", 9)
-            self.font.setStyleHint(QFont.Monospace)
-            self.metrics = QFontMetrics(self.font)
-            self.char, self.high = self.metrics.horizontalAdvance("0"), self.metrics.height() + 4
+            monitor = self.get_display().get_monitor(0)
+            GtkLayerShell.init_for_window(self)
+            GtkLayerShell.set_namespace(self, "claude-rotate-overlay")
+            GtkLayerShell.set_monitor(self, monitor)
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.TOP)
+            GtkLayerShell.set_exclusive_zone(self, -1)
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+            self.edges = {"left": GtkLayerShell.Edge.LEFT, "right": GtkLayerShell.Edge.RIGHT,
+                          "top": GtkLayerShell.Edge.TOP, "bottom": GtkLayerShell.Edge.BOTTOM}
+            self.set_app_paintable(True)
+            self.set_visual(self.get_screen().get_rgba_visual())
+            self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                            | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+            box = monitor.get_geometry()
+            self.area = (0, 0, box.width, box.height)
+            self.text = self.create_pango_layout("0" * 64)
+            self.text.set_font_description(Pango.FontDescription("monospace 9"))
+            wide, self.line = self.text.get_pixel_size()
+            self.char, self.high = wide / 64, self.line + 4
             self.saved = load_layout(layout_path)
+            self.size, self.at = (dot, dot), (0, 0)
             self.rows, self.buttons, self.reading, self.gpu, self.rotation = [], {}, None, None, None
-            self.held, self.moving, self.hover = None, False, None
+            self.held, self.moving, self.hover, self.settling, self.asking = None, False, None, 0, False
             self.meter = Meter()
-            self.net, self.reply = QNetworkAccessManager(self), None
-            self.smi = QProcess(self)
-            self.smi.readyReadStandardOutput.connect(self.read_gpu)
-            self.smi.finished.connect(self.gpu_gone)
-            self.smi.errorOccurred.connect(self.gpu_gone)
-            self.smi.start("nvidia-smi", GPU_QUERY)
-            self.timers = [self.every(SAMPLE_MS, self.sample), self.every(ACCOUNTS_MS, self.ask)]
+            self.smi = Gio.Subprocess.new(["nvidia-smi", *GPU_QUERY], Gio.SubprocessFlags.STDOUT_PIPE)
+            self.lines = Gio.DataInputStream.new(self.smi.get_stdout_pipe())
+            self.lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self.read_gpu)
+            self.connect("draw", self.paint)
+            self.connect("button-press-event", self.press)
+            self.connect("motion-notify-event", self.motion)
+            self.connect("button-release-event", self.release)
+            self.connect("leave-notify-event", self.leave)
+            self.connect("destroy", lambda _: stop(1))
+            GLib.timeout_add(SAMPLE_MS, self.sample)
+            GLib.timeout_add(ACCOUNTS_MS, self.ask)
             self.ask()
 
-        def every(self, ms: int, slot) -> QTimer:
-            timer = QTimer(self)
-            timer.timeout.connect(slot)
-            timer.start(ms)
-            return timer
+        def width_of(self, text: str) -> int:
+            self.text.set_text(text, -1)
+            return self.text.get_pixel_size()[0]
 
-        def read_gpu(self) -> None:
-            while self.smi.canReadLine():
-                self.gpu = gpu(bytes(self.smi.readLine()).decode())
-
-        def gpu_gone(self, *_) -> None:
-            print("nvidia-smi stopped:", self.smi.errorString(), file=sys.stderr)
-            QApplication.exit(1)
-
-        def ask(self) -> None:
-            if self.reply is not None:
+        def read_gpu(self, lines, result) -> None:
+            line, _ = lines.read_line_finish_utf8(result)
+            if line is None:
+                print("nvidia-smi stopped", file=sys.stderr)
+                stop(1)
                 return
-            request = QNetworkRequest(QUrl(url))
-            request.setTransferTimeout(ACCOUNTS_TIMEOUT_MS)
-            self.reply = self.net.get(request)
-            self.reply.finished.connect(self.answered)
+            self.gpu = gpu(line)
+            lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self.read_gpu)
 
-        def answered(self) -> None:
-            reply, self.reply = self.reply, None
-            failed = reply.error() != QNetworkReply.NoError
-            self.rotation = None if failed else rotation(json.loads(bytes(reply.readAll())))
-            reply.deleteLater()
+        def ask(self) -> bool:
+            if not self.asking:
+                self.asking = True
+                threading.Thread(target=self.fetch, daemon=True).start()
+            return GLib.SOURCE_CONTINUE
 
-        def sample(self) -> None:
+        def fetch(self) -> None:
+            """Runs in its own thread: a watcher that does not answer gives None."""
+            try:
+                with urllib.request.urlopen(url, timeout=ACCOUNTS_TIMEOUT_MS / 1000) as reply:
+                    body = reply.read()
+            except OSError:
+                body = None
+            GLib.idle_add(self.answered, body)
+
+        def answered(self, body: Optional[bytes]) -> bool:
+            self.asking = False
+            self.rotation = None if body is None else rotation(json.loads(body))
+            return GLib.SOURCE_REMOVE
+
+        def sample(self) -> bool:
             self.reading = self.meter.read(self.gpu, self.saved.mode == "expanded")
             self.lay()
-
-        def area(self) -> tuple:
-            screen = QApplication.primaryScreen().geometry()
-            return screen.left(), screen.top(), screen.width(), screen.height()
+            return GLib.SOURCE_CONTINUE
 
         def lay(self) -> None:
             """Build the rows of the current size from the last reading, resize, and put the window at its spot unless
-            the pointer holds it. It is raised every time: XWayland gives the clicks to the top window of the X11 stack,
-            and a window activated later goes above this one there even though the desktop still draws it below."""
+            the pointer holds it."""
             if self.reading is None:
                 return
             if self.saved.mode == "collapsed":
-                self.rows, size = [], (dot, dot)
+                self.rows, self.size = [], (dot, dot)
             else:
                 self.rows = panel(self.reading, self.rotation, time.time(), self.saved.mode)
-                widest = max(self.metrics.horizontalAdvance("".join(c.text for c in row)) for row in self.rows
+                widest = max(self.width_of("".join(c.text for c in row)) for row in self.rows
                              if not isinstance(row, Rule))
                 if self.saved.mode == "expanded":
-                    widest = max(widest, WIDE * self.char)
-                size = (2 * pad + widest, 2 * pad + self.high * len(self.rows))
-            self.setFixedSize(*size)
-            self.buttons = self.controls(size[0])
+                    widest = max(widest, math.ceil(WIDE * self.char))
+                self.size = (2 * pad + widest, 2 * pad + self.high * len(self.rows))
+            self.buttons = self.controls(self.size[0])
+            self.set_size_request(*self.size)
+            self.resize(1, 1)
             if self.held is None:
-                self.move(*place(self.saved.spot, size, self.area()))
+                self.put(*place(self.saved.spot, self.size, self.area))
             self.show()
-            self.raise_()
-            self.update()
+            self.queue_draw()
+
+        def put(self, x: int, y: int) -> None:
+            """Move the window to (x, y) by its margins from the corner of its spot, so a new size grows from there."""
+            spot = spot_at(self.saved.spot.corner, x, y, self.size, self.area)
+            self.at = (x, y)
+            down, across = spot.corner.split("-")
+            for edge, margin in ((down, spot.y), (across, spot.x)):
+                GtkLayerShell.set_margin(self, self.edges[edge], margin)
+            for name, edge in self.edges.items():
+                GtkLayerShell.set_anchor(self, edge, name in (down, across))
+
+        def settled(self, *_) -> bool:
+            """Count the two frames after a move: until the second, the pointer's positions are those of the old place."""
+            self.settling -= 1
+            return self.settling > 0
 
         def controls(self, wide: int) -> dict:
-            """Where the toggle and the collapse button are: at the right end of the first Rule row."""
+            """Where (x, y) the toggle and the collapse button are: at the right end of the first Rule row."""
             first = next((i for i, row in enumerate(self.rows) if isinstance(row, Rule)), None)
             if first is None:
                 return {}
-            y = pad + first * self.high + (self.high - knob) // 2
-            right = wide - pad
-            return {"toggle": QRect(right - 2 * knob - 4, y, knob, knob), "collapse": QRect(right - knob, y, knob, knob)}
+            y, right = pad + first * self.high + (self.high - knob) // 2, wide - pad
+            return {"toggle": (right - 2 * knob - 4, y), "collapse": (right - knob, y)}
 
-        def button_at(self, point) -> Optional[str]:
-            return next((name for name, box in self.buttons.items() if box.contains(point)), None)
+        def button_at(self, x: float, y: float) -> Optional[str]:
+            return next((name for name, (left, top) in self.buttons.items()
+                         if left <= x < left + knob and top <= y < top + knob), None)
 
         def keep(self, layout: Layout) -> None:
             self.saved, self.hover = layout, None
             save_layout(layout_path, layout)
             self.lay()
 
-        def mousePressEvent(self, event) -> None:
-            if event.button() == Qt.LeftButton:
-                self.held, self.moving = (self.button_at(event.pos()), event.globalPos(), self.pos()), False
+        def press(self, _, event) -> None:
+            if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS:
+                self.held, self.moving = (self.button_at(event.x, event.y), (event.x, event.y)), False
 
-        def mouseMoveEvent(self, event) -> None:
+        def motion(self, _, event) -> None:
             if self.held is None:
-                over = self.button_at(event.pos())
+                over = self.button_at(event.x, event.y)
                 if over != self.hover:
                     self.hover = over
-                    self.update()
+                    self.queue_draw()
                 return
-            button, start, origin = self.held
-            now = event.globalPos()
-            if button is None and (self.moving or dragged((start.x(), start.y()), (now.x(), now.y()))):
-                self.moving = True
-                self.move(*inside(origin.x() + now.x() - start.x(), origin.y() + now.y() - start.y(),
-                                  (self.width(), self.height()), self.area()))
+            button, start = self.held
+            if button is not None or self.settling or not (self.moving or dragged(start, (event.x, event.y))):
+                return
+            self.moving = True
+            self.put(*inside(round(self.at[0] + event.x - start[0]), round(self.at[1] + event.y - start[1]),
+                             self.size, self.area))
+            self.settling = 2
+            self.add_tick_callback(self.settled)
+            self.queue_draw()
 
-        def mouseReleaseEvent(self, event) -> None:
-            if event.button() != Qt.LeftButton or self.held is None:
+        def release(self, _, event) -> None:
+            if event.button != 1 or self.held is None:
                 return
-            (button, _, _), moving = self.held, self.moving
+            (button, _), moving = self.held, self.moving
             self.held, self.moving = None, False
             if moving:
-                self.keep(self.saved._replace(spot=dock(self.x(), self.y(), (self.width(), self.height()), self.area())))
-            elif button == self.button_at(event.pos()) and after(self.saved.mode, button) != self.saved.mode:
+                self.keep(self.saved._replace(spot=dock(*self.at, self.size, self.area)))
+            elif button == self.button_at(event.x, event.y) and after(self.saved.mode, button) != self.saved.mode:
                 self.keep(self.saved._replace(mode=after(self.saved.mode, button)))
 
-        def leaveEvent(self, _event) -> None:
+        def leave(self, *_) -> None:
             if self.hover is not None:
                 self.hover = None
-                self.update()
+                self.queue_draw()
 
-        def paintEvent(self, _event) -> None:
-            p = QPainter(self)
-            p.setRenderHint(QPainter.Antialiasing)
-            p.setPen(Qt.NoPen)
-            p.setBrush(back)
-            p.drawRoundedRect(QRectF(self.rect()), 9, 9)
+        def paint(self, _, cr) -> bool:
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source_rgba(0, 0, 0, 0)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+            ink(cr, back)
+            rounded(cr, 0, 0, *self.size, 9)
             if self.saved.mode == "collapsed":
-                p.setBrush(tones[health(self.reading, self.rotation)])
-                p.drawEllipse(QRectF(dot / 2 - 4, dot / 2 - 4, 8, 8))
-                return
-            p.setFont(self.font)
+                ink(cr, tones[health(self.reading, self.rotation)])
+                cr.arc(dot / 2, dot / 2, 4, 0, 2 * math.pi)
+                cr.fill()
+                return True
             ruled = False
             for i, row in enumerate(self.rows):
                 y = pad + i * self.high
                 if isinstance(row, Rule):
-                    self.paint_rule(p, row, y, self.width() - pad if ruled else self.buttons["toggle"].left() - 6)
+                    self.paint_rule(cr, row, y, self.size[0] - pad if ruled else self.buttons["toggle"][0] - 6)
                     ruled = True
                     continue
                 x = pad
                 for cell in row:
-                    wide = self.metrics.horizontalAdvance(cell.text)
-                    p.setPen(tones[cell.tone])
-                    p.drawText(x, y, wide, self.metrics.height(), Qt.AlignVCenter | Qt.AlignLeft, cell.text)
+                    wide = self.paint_text(cr, cell.text, x, y, tones[cell.tone])
                     if cell.meter is not None:
-                        self.paint_meter(p, cell, x + 1, y + self.high - 3, wide - 2)
+                        self.paint_meter(cr, cell, x + 1, y + self.high - 3, wide - 2)
                     x += wide
-            self.paint_buttons(p)
+            self.paint_buttons(cr)
+            return True
 
-        def paint_meter(self, p, cell: Cell, x: int, y: int, wide: int) -> None:
-            p.setPen(Qt.NoPen)
-            p.setBrush(track)
-            p.drawRoundedRect(QRectF(x, y, wide, 2), 1, 1)
-            p.setBrush(tones["live" if cell.tone == "fg" else cell.tone])
-            p.drawRoundedRect(QRectF(x, y, wide * min(cell.meter, 100) / 100, 2), 1, 1)
+        def paint_text(self, cr, text: str, x: float, y: float, color: tuple) -> int:
+            """Write text with its top left corner at (x, y) and return its width."""
+            wide = self.width_of(text)
+            ink(cr, color)
+            cr.move_to(x, y)
+            PangoCairo.show_layout(cr, self.text)
+            return wide
 
-        def paint_rule(self, p, rule: Rule, y: int, end: int) -> None:
-            middle, x = y + self.high // 2, pad
-            p.setPen(tones["mute"])
+        def paint_meter(self, cr, cell: Cell, x: float, y: float, wide: float) -> None:
+            ink(cr, track)
+            rounded(cr, x, y, wide, 2, 1)
+            if cell.meter > 0:
+                ink(cr, tones["live" if cell.tone == "fg" else cell.tone])
+                rounded(cr, x, y, wide * min(cell.meter, 100) / 100, 2, 1)
+
+        def paint_rule(self, cr, rule: Rule, y: int, end: float) -> None:
+            def line(start: float, stop_at: float) -> None:
+                ink(cr, track)
+                cr.rectangle(start, y + self.high // 2, stop_at - start, 1)
+                cr.fill()
+
+            x = pad
             for column, text in rule.labels:
-                at, wide = pad + column * self.char, self.metrics.horizontalAdvance(text)
-                p.fillRect(QRectF(x, middle, at - 4 - x, 1), track)
-                p.drawText(at, y, wide, self.high, Qt.AlignVCenter | Qt.AlignLeft, text)
-                x = at + wide + 4
-            p.fillRect(QRectF(x, middle, end - x, 1), track)
+                at = pad + column * self.char
+                line(x, at - 4)
+                x = at + self.paint_text(cr, text, at, y + 2, tones["mute"]) + 4
+            line(x, end)
 
-        def paint_buttons(self, p) -> None:
+        def paint_buttons(self, cr) -> None:
             """The toggle is an outline square, smaller when a click on it shrinks the panel; the collapse is a low
             bar."""
-            p.setBrush(Qt.NoBrush)
-            for name, box in self.buttons.items():
-                pen = QPen(tones["fg" if self.hover == name else "mute"])
-                pen.setWidthF(1.4)
-                p.setPen(pen)
+            cr.set_line_width(1.4)
+            for name, (x, y) in self.buttons.items():
+                ink(cr, tones["fg" if self.hover == name else "mute"])
                 if name == "collapse":
-                    p.drawLine(box.left() + 3, box.bottom() - 3, box.right() - 3, box.bottom() - 3)
+                    cr.move_to(x + 3, y + knob - 4)
+                    cr.line_to(x + knob - 4, y + knob - 4)
                 else:
                     inset = 3 if self.saved.mode == "normal" else 5
-                    p.drawRect(QRectF(box).adjusted(inset, inset, -inset, -inset))
+                    cr.rectangle(x + inset, y + inset, knob - 2 * inset, knob - 2 * inset)
+                cr.stroke()
 
-    app = QApplication(sys.argv[:1])
+    sys.excepthook = crash
     shown = Panel()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: app.quit())
-    code = app.exec_()
-    shown.smi.finished.disconnect()
-    shown.smi.errorOccurred.disconnect()
-    shown.smi.kill()
-    shown.smi.waitForFinished(2000)
-    return code
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, stop, 0)
+    loop.run()
+    shown.smi.force_exit()
+    return code[0]
 
 
 def main(argv=None) -> None:

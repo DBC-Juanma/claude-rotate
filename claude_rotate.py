@@ -462,7 +462,7 @@ def switch(ctx: Ctx, cd: str, target: str, reason: str = "use") -> None:
         if slot is None:
             raise SystemExit(f"account {target} is not enrolled")
         if not usable_oauth(slot.get("claudeAiOauth")):
-            _mark_dead(ctx, target, "vault slot has no usable tokens")
+            _mark_dead(ctx, target, "vault slot has no usable tokens", login=True)
             raise SystemExit(f"account {target} has no usable tokens; log in again and run enroll")
         dead = load_state(ctx)["dead"].get(target)
         if dead:
@@ -524,13 +524,13 @@ def renew(ctx: Ctx, email: str) -> str:
     with ctx.lock():
         slot = load_slot(ctx, email)
         if slot is None or not usable_oauth(slot.get("claudeAiOauth")):
-            return _mark_dead(ctx, email, "vault slot has no usable tokens")
+            return _mark_dead(ctx, email, "vault slot has no usable tokens", login=True)
         try:
             new = ctx.refresh_oauth(slot["claudeAiOauth"], int(ctx.now() * 1000))
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace").strip().replace("\n", " ")[:160]
             if e.code in (400, 401) and "invalid_grant" in text:
-                return _mark_dead(ctx, email, text)
+                return _mark_dead(ctx, email, text, login=True)
             ctx.log("renew_error", email=email, reason=f"HTTP {e.code} {text}")
             return "error"
         except (urllib.error.URLError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
@@ -546,11 +546,12 @@ def renew(ctx: Ctx, email: str) -> str:
         return "ok"
 
 
-def _mark_dead(ctx: Ctx, email: str, reason: str, by: Optional[str] = None) -> str:
-    """Mark email failed for reason; by names the source ("probe" for the accounts reader) when not a login or renewal."""
+def _mark_dead(ctx: Ctx, email: str, reason: str, by: Optional[str] = None, login: bool = False) -> str:
+    """Mark email failed for reason; by names the source ("probe" for the accounts reader) when not a login or renewal;
+    login says the login itself expired (no tokens, a refused refresh token or a 401), so only logging in again fixes it."""
     st = load_state(ctx)
     st["dead"][email] = {"since": (st["dead"].get(email) or {}).get("since", ctx.now()), "reason": reason, "checked": ctx.now(),
-                         **({"by": by} if by else {})}
+                         **({"by": by} if by else {}), **({"login": True} if login else {})}
     save_state(ctx, st)
     ctx.log("account_dead", email=email, reason=reason, by=by)
     return "dead"
@@ -590,6 +591,7 @@ class Hit(NamedTuple):
     uuid: Optional[str]
     resets: Optional[float] = None
     note: bool = False
+    login: bool = False
 
 
 def entry_ts(e: dict) -> Optional[float]:
@@ -624,7 +626,8 @@ def entry_error(line: str) -> Optional[Hit]:
     if isinstance(content, list):
         content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
     resets = (e.get("quotaLimits") or {}).get("resetsAt")
-    return Hit(kind, str(content or ""), entry_ts(e), e.get("uuid"), float(resets) if resets else None)
+    return Hit(kind, str(content or ""), entry_ts(e), e.get("uuid"), float(resets) if resets else None,
+               login=kind == "auth" and (e.get("error") == AUTH_ERROR or e.get("apiErrorStatus") == 401))
 
 
 
@@ -1512,7 +1515,8 @@ class Rotator:
             if cd in load_state(ctx)["guards"] and usable_oauth(live_oauth(cd)):
                 return False
             if not failed:
-                _mark_dead(ctx, cur, fresh[0].text[:160] if fresh else "live login has no usable tokens")
+                _mark_dead(ctx, cur, fresh[0].text[:160] if fresh else "live login has no usable tokens",
+                           login=fresh[0].login if fresh else True)
         return self.rotate(cd)
 
     def recover(self, cd: str) -> None:
@@ -1823,7 +1827,7 @@ class Prober:
                   **asked, **later)
         with self.ctx.lock():
             if not is_dead(load_state(self.ctx), email) and self.same_token(email, token):
-                _mark_dead(self.ctx, email, text, by="probe")
+                _mark_dead(self.ctx, email, text, by="probe", login=e.code == 401)
 
     def back_off(self, email: str, text: str, wait: Optional[int], now: float, asked: dict) -> None:
         backoff = self.reading(email)["backoff"]
@@ -1877,7 +1881,7 @@ def accounts_view(ctx: Ctx, readings: dict, titles: Optional[dict] = None) -> di
             "email": email, "enrolled": email in slots, "active_on": active,
             "state": "failed" if dead else "active" if active else "limited" if limited else "available",
             "limited_until": st["limited"][email] if limited else None,
-            "failed": {"since": dead["since"], "reason": dead["reason"],
+            "failed": {"since": dead["since"], "reason": dead["reason"], "login": bool(dead.get("login")),
                        "retry": max(r.get("next") or 0, r.get("retry") or 0) if dead.get("by") == "probe"
                        else last_try(st, email) + RENEW_EVERY} if dead else None,
             "seat": r.get("seat"), "limits": current_limits(r.get("limits"), now), "token_expires": exp / 1000 if exp else None,

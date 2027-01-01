@@ -40,6 +40,8 @@ None passed the three gates (hard to reverse, surprising, a real trade-off). Eve
 
 ## Verified facts
 
+Since 2027-01-01 the panel is a Wayland layer-shell surface (GTK 3) on the top layer and no longer uses XWayland: XWayland died on 2026-12-31 and COSMIC did not start it again, which left the panel unable to open, and an override-redirect window stayed above full-screen games. The first two facts below are about the X11 window it was before.
+
 - The panel is an X11 override-redirect window on XWayland (`QT_QPA_PLATFORM=xcb`). With `Qt.WindowTransparentForInput` its X input shape is empty; without that flag the shape is the whole window.
 - XWayland here runs with `-enable-ei-portal`: synthetic input (`xdotool`, XTEST) is sent to COSMIC's RemoteDesktop portal, which asks the operator for permission. Synthetic clicks therefore cannot be used to test the panel; a real mouse is needed.
 - One pass over `/proc/<pid>/stat` of the ~1070 processes of this machine takes about 47 ms in Python.

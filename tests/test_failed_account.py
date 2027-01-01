@@ -21,7 +21,22 @@ def test_an_account_its_organization_refuses_is_left_at_once_and_the_stopped_ses
 
     assert cr.current_email(str(cd)) == "b@x.com"
     assert cr.load_state(ctx)["dead"]["a@x.com"]["reason"].startswith("Your organization has disabled")
+    assert "login" not in cr.load_state(ctx)["dead"]["a@x.com"]
     assert panes.submitted == [("%1", cr.CONTINUE_TEXT)]
+
+
+def test_a_session_whose_login_expired_marks_the_account_with_its_login_expired(world):
+    ctx, cd, _ = world
+    session(cd, 1, "s1")
+    r = cr.Rotator(ctx)
+    r.tick()
+    write_turns(cd, "s1", {**ORG_REFUSED, "error": cr.AUTH_ERROR, "apiErrorStatus": 401, "apiErrorCode": None,
+                           "apiErrorType": "authentication_error"})
+
+    r.tick()
+
+    assert cr.current_email(str(cd)) == "b@x.com"
+    assert cr.load_state(ctx)["dead"]["a@x.com"]["login"] is True
 
 
 def test_a_failed_account_stays_in_the_rotation_and_is_tried_again_once_a_renewal_works(world):
