@@ -33,7 +33,7 @@ NOW = 1797350000.0
 RESET_5H = NOW + 3 * 3600
 REFUSED = "HTTP 403 oauth_not_allowed_for_organization: OAuth authentication is currently not allowed for this organization."
 SCREEN = (0, 0, 2560, 1440)
-MARK = {tone: ov.Cell("  ", tone, icon="anthropic") for tone in ("fg", "mute", "warn", "bad")}
+MARK = {tone: ov.Cell("  ", tone, icon="claude") for tone in ("fg", "mute", "warn", "bad")}
 ACCOUNTS = {
     "now": NOW,
     "refreshing": False,

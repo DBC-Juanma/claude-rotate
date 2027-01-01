@@ -46,12 +46,24 @@ PROCESS_WIDE = (21, 9)
 PROVIDER_EVERY = 300
 PROVIDER_TIMEOUT = 30
 ICONS = {
-    "anthropic": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17.304 3.541h-3.672l6.696 16.918H24Zm-10.608 '
-                 '0L0 20.459h3.744l1.37-3.553h7.005l1.369 3.553h3.744L10.536 3.541Zm-.371 10.223L8.616 7.82l2.291 5.945Z"/></svg>',
-    "agy": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 '
-           '2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 '
-           '2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 '
-           '3.81"/></svg>'}
+    "claude": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m4.714 15.956 4.718-2.648.079-.23-.08-.12'
+              '8h-.23l-.79-.048-2.695-.073-2.337-.097-2.265-.122-.57-.121-.535-.704.055-.353.48-.321.685.06 1.518.104 2.277.1'
+              '57 1.651.098 2.447.255h.389l.054-.158-.133-.097-.103-.098-2.356-1.596-2.55-1.688-1.336-.972-.722-.491L2 6.223l'
+              '-.158-1.008.656-.722.88.06.224.061.893.686 1.906 1.476 2.49 1.833.364.304.146-.104.018-.072-.164-.274-1.354-2.'
+              '446-1.445-2.49-.644-1.032-.17-.619a3 3 0 0 1-.103-.729L6.287.133 6.7 0l.995.134.42.364.619 1.415L9.735 4.14l1.'
+              '555 3.03.455.898.243.832.09.255h.159V9.01l.127-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.583.28.48.685-'
+              '.067.444-.286 1.851-.558 2.903-.365 1.942h.213l.243-.242.983-1.306 1.652-2.064.728-.82.85-.904.547-.431h1.032l'
+              '.759 1.129-.34 1.166-1.063 1.347-.88 1.142-1.263 1.7-.79 1.36.074.11.188-.02 2.853-.606 1.542-.28 1.84-.315.83'
+              '2.388.09.395-.327.807-1.967.486-2.307.462-3.436.813-.043.03.049.061 1.548.146.662.036h1.62l3.018.225.79.522.47'
+              '3.638-.08.485-1.213.62-1.64-.389-3.825-.91-1.31-.329h-.183v.11l1.093 1.068 2.003 1.81 2.508 2.33.127.578-.321.'
+              '455-.34-.049-2.204-1.657-.85-.747-1.925-1.62h-.127v.17l.443.649 2.343 3.521.122 1.08-.17.353-.607.213-.668-.12'
+              '2-1.372-1.924-1.415-2.168-1.141-1.943-.14.08-.674 7.254-.316.37-.728.28-.607-.461-.322-.747.322-1.476.388-1.92'
+              '4.316-1.53.285-1.9.17-.632-.012-.042-.14.018-1.432 1.967-2.18 2.945-1.724 1.845-.413.164-.716-.37.066-.662.401'
+              '-.589 2.386-3.036 1.439-1.882.929-1.086-.006-.158h-.055L4.138 18.56l-1.13.146-.485-.456.06-.746.231-.243 1.907'
+              '-1.312Z"/></svg>',
+    "agy": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-'
+           '1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 '
+           '4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></svg>'}
 
 
 class Cpu(NamedTuple):
@@ -426,17 +438,17 @@ def account_rows(rot: Optional[Rotation], quotas: tuple, now: float, detail: boo
     email, with or without a licence): the active accounts first, then the rest by when their quota renews, soonest
     first, and last the providers' without a reading. With detail a row also has the model's weekly use, when the token
     expires and how long ago the account was read, and every failed account has a second row with its error and next try."""
-    claude = [] if rot is None else [(a, "anthropic", None, None) for a in rot.accounts] + [
-        (f.account, "anthropic", f"login expired: {f.reason}" if f.account.state == "expired" else f.reason, f.retry)
+    claude = [] if rot is None else [(a, "claude", None, None) for a in rot.accounts] + [
+        (f.account, "claude", f"login expired: {f.reason}" if f.account.state == "expired" else f.reason, f.retry)
         for f in rot.failed]
     read = [q for q in quotas if q.error is None and q.account.read_at is not None]
     unread = [q for q in quotas if q not in read]
     shown = sorted(claude + [(q.account, q.provider.icon, None, None) for q in read],
                    key=lambda row: (row[0].state not in ("active", "stopped"), renews(row[0], now)))
     shown += [(q.account, q.provider.icon, q.error, None) for q in unread]
-    wide = max((len(a.name) for a, *_ in shown), default=0)
+    wide = min(max((len(a.name) for a, *_ in shown), default=0), NAME_WIDE[1])
     if detail:
-        wide = min(max(wide, NAME_WIDE[0]), NAME_WIDE[1])
+        wide = max(wide, NAME_WIDE[0])
     labels = ((wide + 5, "5h"), (wide + 17, "week")) if shown else ()
     if detail and labels:
         labels = ((2, "accounts"),) + labels + ((wide + 32, "model"), (wide + 40, "token"), (wide + 47, "read"))
@@ -607,15 +619,15 @@ def quota_account(name: str, doc: dict, now: float) -> Account:
 
 
 def agy_account(name: str, doc: dict, now: float) -> Account:
-    """The account called name from `agy usage --json`: its group of models with most quota left, the soonest to renew
-    between equals. A disabled window has no use and no reset."""
+    """The account called name from `agy usage --json`: its Gemini models, agy's own quota, and not the separate one
+    of its Claude and GPT models. A disabled window has no use and no reset."""
     def window(b: dict) -> dict:
         if b.get("disabled"):
             return {"window": b["window"], "used": None}
         return {"window": b["window"], "used": (1 - b["remaining_fraction"]) * 100, "resets_at": b.get("reset_time")}
 
-    groups = [quota_account(name, {"windows": [window(b) for b in g["buckets"]]}, now) for g in doc["command"]["data"]["groups"]]
-    return min(groups, key=lambda a: (max(a.session or 0, a.weekly or 0), renews(a, now)))
+    gemini = [g["buckets"] for g in doc["command"]["data"]["groups"] if g["buckets"][0]["id"].startswith("gemini")][0]
+    return quota_account(name, {"windows": [window(b) for b in gemini]}, now)
 
 
 FORMATS = {"agy": agy_account, "quota": quota_account}
@@ -802,7 +814,7 @@ def run(url: str, layout_path: Path, providers_path: Path) -> int:
             self.size, self.at = (dot, dot), (0, 0)
             self.rows, self.buttons, self.reading, self.gpu, self.rotation = [], {}, None, None, None
             self.held, self.moving, self.hover, self.settling, self.asking = None, False, None, 0, False
-            self.meter, self.providers, self.icons = Meter(), Providers(providers_path), {"anthropic": load_icon("anthropic")}
+            self.meter, self.providers, self.icons = Meter(), Providers(providers_path), {"claude": load_icon("claude")}
             self.smi = Gio.Subprocess.new(["nvidia-smi", *GPU_QUERY], Gio.SubprocessFlags.STDOUT_PIPE)
             self.lines = Gio.DataInputStream.new(self.smi.get_stdout_pipe())
             self.lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self.read_gpu)

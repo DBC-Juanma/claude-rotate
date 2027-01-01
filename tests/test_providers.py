@@ -7,7 +7,7 @@ import pytest
 import claude_rotate_overlay as ov
 from tests.test_overlay import ACCOUNTS, FINE, NOW, accounts, sample, texts, utc  # noqa: F401
 
-AGY_RESET = 1798941579.0
+AGY_RESET = 1799027979.0
 AGY = {"command": {"name": "usage", "data": {"groups": [
     {"name": "Gemini Models", "buckets": [
         {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": "2027-01-04T01:59:39Z"},
@@ -53,14 +53,13 @@ def quota(name, *numbers, icon="agy", error=None):
 AGY_FREE = quota("agy", "available", 0, None, 0, None)
 
 
-def test_ac1_agy_is_one_account_with_its_group_that_has_most_quota_left():
-    assert ov.agy_account("agy", AGY, NOW) == ov.Account("agy", "available", 0, None, 0, None, None, None, NOW)
-    assert ov.agy_account("agy", agy((0.75, None), (0.2, None)), NOW) == ov.Account("agy", "available", None, None, 25, None, None, None, NOW)
+def test_ac1_agy_shows_its_gemini_quota_used_up_although_its_other_models_have_theirs_whole():
+    assert ov.agy_account("agy", AGY, NOW) == ov.Account("agy", "limited", None, None, 100, AGY_RESET, None, None, NOW)
 
 
-def test_ac1_agy_is_limited_only_when_every_group_is_used_up_and_then_shows_the_soonest_to_renew():
-    got = ov.agy_account("agy", agy((0, "2027-01-04T01:59:39Z"), (0, "2027-01-05T01:59:39Z")), NOW)
-    assert got == ov.Account("agy", "limited", None, None, 100, AGY_RESET + 86400, None, None, NOW)
+def test_ac1_agy_is_available_while_gemini_has_quota_although_its_other_models_have_none():
+    got = ov.agy_account("agy", agy((0.75, None), (0, "2027-01-05T01:59:39Z")), NOW)
+    assert got == ov.Account("agy", "available", None, None, 25, None, None, None, NOW)
 
 
 def test_ac1_ac2_a_provider_is_one_row_among_the_claude_accounts_by_when_it_renews_with_its_icon_first():
@@ -75,7 +74,7 @@ def test_ac1_ac2_a_provider_is_one_row_among_the_claude_accounts_by_when_it_rene
         "  ● zai  30% 18:03   12% we 15:53",
         "  × a     0% –      100% 00:13",
     ]
-    assert [row[0].icon for row in rows[2:]] == ["anthropic", "agy", "anthropic", "anthropic", "/i/zai.svg", "anthropic"]
+    assert [row[0].icon for row in rows[2:]] == ["claude", "agy", "claude", "claude", "/i/zai.svg", "claude"]
     assert rows[3][:3] == (ov.Cell("  ", "fg", icon="agy"), ov.Cell("● ", "live"), ov.Cell("agy ", "fg"))
 
 
@@ -219,3 +218,9 @@ def test_the_refresh_button_makes_a_provider_due_before_its_turn(tmp_path):
 
     assert [q.provider.name for q in providers.poll(NOW + 10)] == ["agy"]
     assert providers.poll(NOW + 12) == []
+
+
+@pytest.mark.parametrize("mode", ["normal", "expanded"])
+def test_a_long_account_name_is_cut_at_10_characters(mode):
+    rows = ov.account_rows(None, (quota("someone.with.a.long.name", "available", 0, None, 0, None),), NOW, mode == "expanded")
+    assert rows[1][2].text == "someone.w… "

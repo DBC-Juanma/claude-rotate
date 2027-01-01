@@ -14,9 +14,9 @@ The operator simplified the first design on 2027-01-01: one row per account with
 
 Q1 to Q7 were first settled on 2027-01-01; Q1, Q4 and Q7 are as the operator simplified them the same day.
 
-- **Q1**: one row per account. For agy it is the group with most quota left, the one whose fullest window is the least used, because the account is available while any group is. It is limited only when every group is used up, and then shows the group that renews first.
+- **Q1**: one row per account. For agy it is the Gemini group. It first showed the group with most quota left, and the operator rejected it the same day: with Gemini used up, the whole Claude and GPT quota made the account look free.
 - **Q2** (hard to reverse): an entry holds `name`, `icon`, `command` (argv), `env` (extra variables), `every` (seconds) and `format`: `agy`, built in, or `quota`, the panel's own JSON that any script can print. Rejected: code per provider in the panel (every provider needs a release), and reading them in the watcher (puts a concern that is not Claude's in the rotation daemon). The panel runs what the file says, so the file must be private.
-- **Q3**: built-in marks for Anthropic and for agy (the Gemini sparkle; there is no Antigravity logo on disk); any entry can name its own SVG or PNG file. The icon is the first thing of every row, before the state dot.
+- **Q3**: built-in icons of Claude (Simple Icons, CC0) and Antigravity (LobeHub icons, MIT), which the operator preferred to the Anthropic mark and the Gemini sparkle of the first version; any entry can name its own SVG or PNG file. The icon is the first thing of every row, before the state dot.
 - **Q4**: one list with the Claude accounts, in the order it had: the active Claude account first, then every account by when it renews. A provider account that failed or was not read yet has no reset to order by and comes last.
 - **Q5**: read at panel start, then every 300 seconds unless the entry sets `every`.
 - **Q6**: the collapsed dot and NO ACCOUNT stay about Claude only.
@@ -30,8 +30,8 @@ Q1 to Q7 were first settled on 2027-01-01; Q1, Q4 and Q7 are as the operator sim
 
 ## Acceptance criteria
 
-- **AC1**: one agy row among the Claude accounts, placed by when it renews, with the 5-hour and weekly use and resets of its group with most quota left; its dot is the limited ring only when every group is used up.
-- **AC2**: every row starts with its provider's icon: the Anthropic mark on the Claude rows, the Gemini sparkle on the agy row.
+- **AC1**: one agy row among the Claude accounts, placed by when it renews, with the 5-hour and weekly use and resets of its Gemini group; its dot is the limited ring when that is used up.
+- **AC2**: every row starts with its provider's icon: Claude's on the Claude rows, Antigravity's on the agy row.
 - **AC3**: an entry added to `providers.json` whose command prints the `quota` JSON adds its row within one refresh, with no restart, and may name its own icon file.
 - **AC4**: a provider whose command fails or times out keeps its row with dashes, after the accounts that have a reading, and, expanded, shows the error; the panel keeps drawing.
 - **AC5**: the machine numbers keep updating every 2 seconds while a provider command runs.

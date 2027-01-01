@@ -248,17 +248,17 @@ The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for
 ```
 CPU  7 RAM 79 SWP 54 GPU  1 IO  0
 ─────────── 5h ──────── week ─  ↻ ▢ ▁
-A ● social  46% 03:09   56% sa 23:59
-✦ ● agy      0% –        0% –
-A × amv     99% 01:10   61% 23:00
-A ○ pm     100% 01:39   27% sa 12:59
-A ○ juanma   0% –      100% 01:59
-A ○ hello  100% 02:20   25% su 23:00
+✳ ● social  46% 03:09   56% sa 23:59
+✳ × amv     99% 01:10   61% 23:00
+✳ ○ pm     100% 01:39   27% sa 12:59
+✳ ○ juanma   0% –      100% 01:59
+✳ ○ hello  100% 02:20   25% su 23:00
+▲ ○ me       –  –      100% mo 08:59
 ```
 
 - the machine, in percent: CPU, RAM and swap in use, GPU use (one `nvidia-smi` kept running, one line every 2 seconds) and IO, which is the share of the last 10 seconds some task waited on a disk (`/proc/pressure/io`);
 - one row per account, failed ones included (the limits belong to the email, with or without a licence): the active account first, then the rest ordered by when its quota renews, soonest first, by both windows: the weekly reset when the week is used up, else the 5-hour reset, and between equals the weekly reset (a window with no reset ahead counts as now): its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
-- on the left of every row, the icon of its provider: the Anthropic mark (`A` above) on the Claude accounts and, on those of [other providers](#accounts-at-other-providers), the one their entry names (`✦` is agy's);
+- on the left of every row, the icon of its provider: Claude's (`✳` above) on the Claude accounts and, on those of [other providers](#accounts-at-other-providers), the one their entry names (`▲` is Antigravity's);
 - `×` names the failed accounts and an amber `!` the ones whose login expired (the refresh token was refused, the tokens are gone or the API answered 401), which only a new `claude-rotate login` and `enroll` bring back; and `NO ACCOUNT until HH:MM` appears when every account is limited.
 
 **Expanded** shows much more, in four blocks:
@@ -274,11 +274,11 @@ IO     0%  read 1.2 MB/s  write 14.0 MB/s
 claude ×17               12.0%    claude ×17              14.2 GB
 node ×9                   4.0%    chrome ×31               6.1 GB
 ── accounts ─ 5h ──────── week ────────── model ── token ─ read ─
-A ● social    46% 03:09   56% sa 23:59   31%    12:40   3 min
-✦ ● agy        0% –        0% –            –    –       2 min
-A × amv       99% 01:10   61% 23:00       4%    09:15     1 h
+✳ ● social    46% 03:09   56% sa 23:59   31%    12:40   3 min
+✳ × amv       99% 01:10   61% 23:00       4%    09:15     1 h
   HTTP 403 oauth_not_allowed_for_organization: OAu…  retry 10:36
-A ○ pm       100% 01:39   27% sa 12:59    5%    14:02  22 min
+✳ ○ pm       100% 01:39   27% sa 12:59    5%    14:02  22 min
+▲ ○ me         –  –      100% mo 08:59      –    –       2 min
 ── sessions ────────────────────────────────────────────────────
 ? a session that waits for you
 ● a session that is working
@@ -302,7 +302,7 @@ The panel also shows accounts at other LLM providers, in the same list and the s
 
 ```json
 {"providers": [
-  {"name": "agy", "icon": "agy", "command": ["agy", "usage", "--json"], "format": "agy"},
+  {"name": "me", "icon": "agy", "command": ["agy", "usage", "--json"], "format": "agy"},
   {"name": "acme", "icon": "~/icons/acme.svg", "command": ["/home/you/bin/acme-quota"], "format": "quota",
    "env": {"ACME_API_KEY": "your key"}, "every": 600}
 ]}
@@ -310,8 +310,8 @@ The panel also shows accounts at other LLM providers, in the same list and the s
 
 | Field | Meaning |
 |---|---|
-| `name` | what the row is called |
-| `icon` | `anthropic`, `agy`, or the path of an SVG (drawn as a one-color shape) or a PNG (drawn in its own colors) |
+| `name` | what the row is called, cut at 10 characters; the Claude rows use the part of the email before the `@` |
+| `icon` | `claude`, `agy` (Antigravity's), or the path of an SVG (drawn as a one-color shape) or a PNG (drawn in its own colors) |
 | `command` | the program and its arguments, run without a shell and stopped after 30 seconds |
 | `format` | what the command prints: `agy` for `agy usage --json`, or `quota` |
 | `env` | optional: variables added to the command's environment, such as an API key. The panel never shows their values |
@@ -326,7 +326,7 @@ A `quota` command prints this JSON:
 
 `used` is a percent from 0 to 100, or null; `resets_at` is epoch seconds, ISO 8601 or null; a window left out shows a dash.
 
-agy has two groups of models with limits of their own (Gemini, and Claude and GPT). Its row shows the group with most quota left, and it is limited only when both are used up.
+agy has two groups of models with limits of their own (Gemini, and Claude and GPT). Its row shows the Gemini one, which is agy's own: it is limited when that is used up, whatever is left for Claude and GPT.
 
 The panel runs what this file says and the file may hold keys, so it must be yours alone: `chmod 600 ~/.config/claude-rotate/providers.json`. When others can open it, or it is not valid, the panel reads none of it and says so in a red row. A change to the file is noticed within 2 seconds, with no restart. An account whose command fails goes to the end of the list with `×` and dashes, and the expanded panel shows the error under it.
 
