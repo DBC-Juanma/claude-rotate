@@ -14,7 +14,7 @@ It is a single Python file with no dependencies. It runs on Linux as a backgroun
 - **Idle accounts stay logged in.** Their tokens are renewed every 6 hours without spending quota.
 - **Remote Control survives the switch.** Bridges of the old account are closed and `/remote-control` is reconnected.
 - **Live usage per account.** A local JSON endpoint (`http://127.0.0.1:8790/api/accounts`) with each account's 5-hour and weekly use, reset times and state.
-- **Optional on-screen panel** with the machine's load and every account's usage, marking limited, failed and expired-login accounts.
+- **Optional on-screen panel** with the machine's load and every account's usage, marking limited, failed and expired-login accounts, with the quota of your accounts at other LLM providers in the same list.
 
 ## Quick start
 
@@ -247,16 +247,18 @@ The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for
 
 ```
 CPU  7 RAM 79 SWP 54 GPU  1 IO  0
-───────── 5h ──────── week ─  ↻ ▢ ▁
-● social  46% 03:09   56% sa 23:59
-× amv     99% 01:10   61% 23:00
-○ pm     100% 01:39   27% sa 12:59
-○ juanma   0% –      100% 01:59
-○ hello  100% 02:20   25% su 23:00
+─────────── 5h ──────── week ─  ↻ ▢ ▁
+A ● social  46% 03:09   56% sa 23:59
+✦ ● agy      0% –        0% –
+A × amv     99% 01:10   61% 23:00
+A ○ pm     100% 01:39   27% sa 12:59
+A ○ juanma   0% –      100% 01:59
+A ○ hello  100% 02:20   25% su 23:00
 ```
 
 - the machine, in percent: CPU, RAM and swap in use, GPU use (one `nvidia-smi` kept running, one line every 2 seconds) and IO, which is the share of the last 10 seconds some task waited on a disk (`/proc/pressure/io`);
 - one row per account, failed ones included (the limits belong to the email, with or without a licence): the active account first, then the rest ordered by when its quota renews, soonest first, by both windows: the weekly reset when the week is used up, else the 5-hour reset, and between equals the weekly reset (a window with no reset ahead counts as now): its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
+- on the left of every row, the icon of its provider: the Anthropic mark (`A` above) on the Claude accounts and, on those of [other providers](#accounts-at-other-providers), the one their entry names (`✦` is agy's);
 - `×` names the failed accounts and an amber `!` the ones whose login expired (the refresh token was refused, the tokens are gone or the API answered 401), which only a new `claude-rotate login` and `enroll` bring back; and `NO ACCOUNT until HH:MM` appears when every account is limited.
 
 **Expanded** shows much more, in four blocks:
@@ -271,10 +273,12 @@ IO     0%  read 1.2 MB/s  write 14.0 MB/s
 ── by CPU ───────────────────────── by RAM ─────────────────────
 claude ×17               12.0%    claude ×17              14.2 GB
 node ×9                   4.0%    chrome ×31               6.1 GB
-── accounts 5h ──────── week ────────── model ── token ─ read ──
-● social    46% 03:09   56% sa 23:59   31%    12:40   3 min
-○ pm       100% 01:39   27% sa 12:59    5%    14:02  22 min
-× amv      HTTP 403 oauth_not_allowed_for_organiz…  retry 10:36
+── accounts ─ 5h ──────── week ────────── model ── token ─ read ─
+A ● social    46% 03:09   56% sa 23:59   31%    12:40   3 min
+✦ ● agy        0% –        0% –            –    –       2 min
+A × amv       99% 01:10   61% 23:00       4%    09:15     1 h
+  HTTP 403 oauth_not_allowed_for_organization: OAu…  retry 10:36
+A ○ pm       100% 01:39   27% sa 12:59    5%    14:02  22 min
 ── sessions ────────────────────────────────────────────────────
 ? a session that waits for you
 ● a session that is working
@@ -283,7 +287,7 @@ node ×9                   4.0%    chrome ×31               6.1 GB
 
 - the machine: each percent of the normal row, then the CPU's temperature (the hwmon chip `k10temp`, `coretemp` or `zenpower`) and the load averages, RAM and swap in GB and the memory stall (`stall`), the GPU's temperature and memory, and what the disks read and write;
 - the four groups of same-named processes that use most CPU and the four that hold most RAM. CPU is the percent of the whole machine, on the same scale as the CPU number; RAM is the sum of the group's resident memory, which counts shared pages once per process. Processes are read only while the panel is expanded, and the CPU list shows `…` until the second reading;
-- the accounts: the normal columns, then the weekly use of the model (`weekly_scoped`), when the token expires and how long ago the account was read. Every failed account has its own row with the reason and when it is tried again;
+- the accounts: the normal columns, then the weekly use of the model (`weekly_scoped`), when the token expires and how long ago the account was read. Every failed account has a second row with the reason and when it is tried again;
 - the sessions: the ones waiting for you (`?`) and the ones working (`●`) by title, then how many are idle and how many are in any other state.
 
 **Collapsed** is a dot of 24 pixels that leaves the screen free. It is blue while all is well, amber or red when a number of the normal row is, and red when no account serves or the watcher does not answer.
@@ -291,6 +295,42 @@ node ×9                   4.0%    chrome ×31               6.1 GB
 Three buttons sit at the right of the first separator. The round arrow refreshes: the watcher reads every account again, the failed ones first, and moves to the next available account even when the current one still has quota. With none available it keeps looking for 2 minutes, and the arrow stays blue meanwhile; this is the button to press after moving a licence to another account. The requests still go out one every 10 seconds, and an account the usage endpoint rate-limited (429) still waits its time. The other two change the size: the square toggles normal and expanded, the bar collapses. A click on the collapsed dot returns to normal. Dragging from any other point moves the panel, collapsed too; it stays where it is dropped and never leaves the screen. When the size changes, the corner of the panel nearest to the screen's edge stays in place, so it grows inwards. Size and position are kept in `overlay.json` in claude-rotate's [state directory](#configuration-and-state-files) (`--layout PATH` for another file) and survive a restart. A click on the panel is taken by the panel: it does not reach the window under it.
 
 Every percent has a thin meter under it. A number turns amber at 75 and red at 90; RAM also turns amber or red when tasks stall on memory (5 % and 10 % of the last 10 seconds, `/proc/pressure/memory`), which is the sign the machine is about to choke, and IO at 15 and 30. The machine's numbers are read every 2 seconds from `/proc`; the accounts come from the watcher's `/api/accounts` every 5 seconds (`--url` for another address), and the panel says `claude-rotate not responding` while that does not answer.
+
+#### Accounts at other providers
+
+The panel also shows accounts at other LLM providers, in the same list and the same order as the Claude ones, so you see which are available. They are only shown: claude-rotate never switches to them, and the collapsed dot and `NO ACCOUNT` are about Claude alone. Each one is an entry of `providers.json`, beside `overlay.json` (`--providers PATH` for another file), with a command that prints its quota:
+
+```json
+{"providers": [
+  {"name": "agy", "icon": "agy", "command": ["agy", "usage", "--json"], "format": "agy"},
+  {"name": "acme", "icon": "~/icons/acme.svg", "command": ["/home/you/bin/acme-quota"], "format": "quota",
+   "env": {"ACME_API_KEY": "your key"}, "every": 600}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | what the row is called |
+| `icon` | `anthropic`, `agy`, or the path of an SVG (drawn as a one-color shape) or a PNG (drawn in its own colors) |
+| `command` | the program and its arguments, run without a shell and stopped after 30 seconds |
+| `format` | what the command prints: `agy` for `agy usage --json`, or `quota` |
+| `env` | optional: variables added to the command's environment, such as an API key. The panel never shows their values |
+| `every` | optional: seconds between readings, 300 by default |
+
+A `quota` command prints this JSON:
+
+```json
+{"windows": [{"window": "5h", "used": 40, "resets_at": 1798800000},
+             {"window": "weekly", "used": 12, "resets_at": "2027-01-04T01:59:39Z"}]}
+```
+
+`used` is a percent from 0 to 100, or null; `resets_at` is epoch seconds, ISO 8601 or null; a window left out shows a dash.
+
+agy has two groups of models with limits of their own (Gemini, and Claude and GPT). Its row shows the group with most quota left, and it is limited only when both are used up.
+
+The panel runs what this file says and the file may hold keys, so it must be yours alone: `chmod 600 ~/.config/claude-rotate/providers.json`. When others can open it, or it is not valid, the panel reads none of it and says so in a red row. A change to the file is noticed within 2 seconds, with no restart. An account whose command fails goes to the end of the list with `×` and dashes, and the expanded panel shows the error under it.
+
+#### Installing it
 
 It needs the system Python with GTK 3 and layer-shell (`sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1`), an NVIDIA GPU with `nvidia-smi`, and a Wayland desktop with `zwlr_layer_shell_v1` (checked on COSMIC; GNOME does not have it). It does not use XWayland. It is on the layer of the desktop's own panels: above every window, and hidden by a full-screen one such as a game. It does not avoid those panels: the first time it appears 16 pixels from the right edge and 72 from the bottom of the first monitor, and from then on where you drag it.
 
@@ -536,6 +576,7 @@ State lives in `$XDG_CONFIG_HOME/claude-rotate` (default `~/.config/claude-rotat
 | `state.json` | `limited` (limited-until times), `dead` (failed accounts; `by=probe` when the accounts reader failed it), `renewed` (last renewal), `switched_at`, `on` (the account last seen on each config dir), `guards` (120-second post-switch guards) |
 | `readings.json` | the accounts reader's last reading per account: seat, limits, when read, last error, next try |
 | `overlay.json` | the [on-screen panel](#the-on-screen-panel-optional)'s size (`collapsed`, `normal`, `expanded`) and position: a screen corner and the margins from it |
+| `providers.json` | written by you: the [accounts at other providers](#accounts-at-other-providers) the panel shows |
 | `lock` | inter-process lock shared by the watcher and the commands |
 
 Files claude-rotate reads or writes in each config dir:
@@ -631,7 +672,7 @@ The on-screen panel, if you installed it:
 ```bash
 systemctl --user disable --now claude-rotate-overlay
 rm ~/.config/systemd/user/claude-rotate-overlay.service ~/.local/bin/claude-rotate-overlay
-rm -f ~/.config/claude-rotate/overlay.json
+rm -f ~/.config/claude-rotate/overlay.json ~/.config/claude-rotate/providers.json
 ```
 
 Your config dirs stay logged in to whichever account was live at that moment.

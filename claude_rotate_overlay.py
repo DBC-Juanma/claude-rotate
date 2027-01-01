@@ -1,22 +1,25 @@
 #!/usr/bin/python3
-"""claude-rotate-overlay: a panel, always on top, with this machine's load and the Claude accounts. It has three sizes
-and can be dragged anywhere on the screen."""
+"""claude-rotate-overlay: a panel, always on top, with this machine's load, the Claude accounts and those of other LLM
+providers. It has three sizes and can be dragged anywhere on the screen."""
 import argparse
 import json
 import math
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional
 
 ACCOUNTS_URL = "http://127.0.0.1:8790/api/accounts"
 LAYOUT_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-rotate" / "overlay.json"
+PROVIDERS_PATH = LAYOUT_PATH.with_name("providers.json")
 SAMPLE_MS = 2000
 ACCOUNTS_MS = 5000
 ACCOUNTS_TIMEOUT_MS = 4000
@@ -40,6 +43,15 @@ TOP = 4
 WIDE = 64
 NAME_WIDE = (8, 10)
 PROCESS_WIDE = (21, 9)
+PROVIDER_EVERY = 300
+PROVIDER_TIMEOUT = 30
+ICONS = {
+    "anthropic": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17.304 3.541h-3.672l6.696 16.918H24Zm-10.608 '
+                 '0L0 20.459h3.744l1.37-3.553h7.005l1.369 3.553h3.744L10.536 3.541Zm-.371 10.223L8.616 7.82l2.291 5.945Z"/></svg>',
+    "agy": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 '
+           '2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 '
+           '2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 '
+           '3.81"/></svg>'}
 
 
 class Cpu(NamedTuple):
@@ -129,10 +141,26 @@ class Cell(NamedTuple):
     text: str
     tone: str
     meter: Optional[int] = None
+    icon: Optional[str] = None
 
 
 class Rule(NamedTuple):
     labels: tuple
+
+
+class Provider(NamedTuple):
+    name: str
+    icon: str
+    command: tuple
+    env: tuple
+    every: float
+    format: str
+
+
+class Quota(NamedTuple):
+    provider: Provider
+    account: Account
+    error: Optional[str]
 
 
 class Spot(NamedTuple):
@@ -371,12 +399,12 @@ def strip(row: tuple) -> tuple:
     return row
 
 
-def account_row(a: Account, wide: int, now: float, detail: bool) -> tuple:
-    """One account's row: its dot and name, its 5-hour and weekly use and when each resets; with detail also the model's
-    weekly use, when the token expires and how long ago the account was read."""
+def account_row(a: Account, icon: str, wide: int, now: float, detail: bool) -> tuple:
+    """One account's row: its provider's icon, its dot and name, its 5-hour and weekly use and when each resets; with
+    detail also the model's weekly use, when the token expires and how long ago the account was read."""
     dot, dot_tone, name_tone = DOTS[a.state]
-    row = (Cell(dot, dot_tone), Cell(f"{cut(a.name, wide).ljust(wide)} ", name_tone), used(a.session),
-           Cell(f" {when(a.session_resets, now).ljust(5)}  ", "mute"), used(a.weekly))
+    row = (Cell("  ", name_tone, icon=icon), Cell(dot, dot_tone), Cell(f"{cut(a.name, wide).ljust(wide)} ", name_tone),
+           used(a.session), Cell(f" {when(a.session_resets, now).ljust(5)}  ", "mute"), used(a.weekly))
     if not detail:
         return row + (Cell(f" {when(a.weekly_resets, now)}", "mute"),)
     token = "–" if a.token_expires is None else clock(a.token_expires)
@@ -392,27 +420,33 @@ def renews(a: Account, now: float) -> tuple:
     return ahead(first), ahead(a.weekly_resets)
 
 
-def account_rows(rot: Rotation, now: float, detail: bool) -> list:
-    """The Rule naming the columns and one row per account with its 5-hour and weekly use and when each resets, failed
-    ones included with their last reading (the limits belong to the email, with or without a licence): the active
-    accounts first, then the rest by when their quota renews, soonest first. With detail a row also has the model's weekly use, when the token expires and
-    how long ago the account was read, and every failed account has a second row with its reason and next try."""
-    why = {f.account: f for f in rot.failed}
-    shown = sorted(list(rot.accounts) + list(why), key=lambda a: (a.state not in ("active", "stopped"), renews(a, now)))
-    wide = max((len(a.name) for a in shown), default=0)
+def account_rows(rot: Optional[Rotation], quotas: tuple, now: float, detail: bool) -> list:
+    """The Rule naming the columns and one row per account, the Claude ones and the other providers', with its 5-hour and
+    weekly use and when each resets, failed Claude ones included with their last reading (the limits belong to the
+    email, with or without a licence): the active accounts first, then the rest by when their quota renews, soonest
+    first, and last the providers' without a reading. With detail a row also has the model's weekly use, when the token
+    expires and how long ago the account was read, and every failed account has a second row with its error and next try."""
+    claude = [] if rot is None else [(a, "anthropic", None, None) for a in rot.accounts] + [
+        (f.account, "anthropic", f"login expired: {f.reason}" if f.account.state == "expired" else f.reason, f.retry)
+        for f in rot.failed]
+    read = [q for q in quotas if q.error is None and q.account.read_at is not None]
+    unread = [q for q in quotas if q not in read]
+    shown = sorted(claude + [(q.account, q.provider.icon, None, None) for q in read],
+                   key=lambda row: (row[0].state not in ("active", "stopped"), renews(row[0], now)))
+    shown += [(q.account, q.provider.icon, q.error, None) for q in unread]
+    wide = max((len(a.name) for a, *_ in shown), default=0)
     if detail:
         wide = min(max(wide, NAME_WIDE[0]), NAME_WIDE[1])
-    labels = ((wide + 3, "5h"), (wide + 15, "week")) if shown else ()
+    labels = ((wide + 5, "5h"), (wide + 17, "week")) if shown else ()
     if detail and labels:
-        labels = ((2, "accounts"),) + labels + ((wide + 30, "model"), (wide + 38, "token"), (wide + 45, "read"))
+        labels = ((2, "accounts"),) + labels + ((wide + 32, "model"), (wide + 40, "token"), (wide + 47, "read"))
     rows = [Rule(labels)]
-    for a in shown:
-        rows.append(account_row(a, wide, now, detail))
-        f = why.get(a)
-        if f and detail:
-            tail = f"  retry {clock(f.retry)}" if f.retry else ""
+    for a, icon, error, retry in shown:
+        rows.append(account_row(a, icon, wide, now, detail))
+        if error and detail:
+            tail = f"  retry {clock(retry)}" if retry else ""
             room = WIDE - 2 - len(tail)
-            reason = cut(f"login expired: {f.reason}" if f.account.state == "expired" else f.reason, room)
+            reason = cut(error, room)
             rows.append((Cell("  ", "mute"),)
                         + ((Cell(reason.ljust(room), "mute"), Cell(tail, "mute")) if tail else (Cell(reason, "mute"),)))
     return rows
@@ -432,15 +466,19 @@ def session_rows(sessions: tuple) -> list:
     return rows + ([(Cell("· ", "mute"), Cell(" · ".join(parts), "mute"))] if parts else [])
 
 
-def panel(sample: Sample, rot: Optional[Rotation], now: float, mode: str = "normal") -> list:
-    """The panel's rows (rot is None when the watcher did not answer). Normal: the machine, a Rule naming the columns
-    and one row of cells per account, failed ones included, with its 5-hour and weekly use and when each resets.
-    Expanded: the machine in detail, the heaviest processes, the accounts in detail and the sessions."""
+def panel(sample: Sample, rot: Optional[Rotation], now: float, mode: str = "normal", quotas: tuple = (),
+          problem: Optional[str] = None) -> list:
+    """The panel's rows (rot is None when the watcher did not answer; quotas are the other providers' accounts and problem
+    what is wrong with their file). Normal: the machine, a Rule naming the columns and one row of cells per account,
+    failed ones included, with its 5-hour and weekly use and when each resets. Expanded: the machine in detail, the
+    heaviest processes, the accounts in detail and the sessions."""
     detail = mode == "expanded"
     rows = machine_detail(sample) + heaviest(sample) if detail else [machine(sample)]
+    rows += account_rows(rot, quotas, now, detail)
+    if problem:
+        rows.append((Cell(cut(problem, WIDE), "bad"),))
     if rot is None:
-        return rows + [Rule(()), (Cell("claude-rotate not responding", "bad"),)]
-    rows += account_rows(rot, now, detail)
+        return rows + [(Cell("claude-rotate not responding", "bad"),)]
     stopped = [(Cell(f"NO ACCOUNT until {clock(rot.stopped_until)}", "bad"),)] if rot.stopped_until else []
     return rows + stopped + (session_rows(rot.sessions) if detail else [])
 
@@ -506,6 +544,140 @@ def save_layout(path: Path, layout: Layout) -> None:
     os.replace(partial, path)
 
 
+def plain(text: str) -> str:
+    """text on one line, without control characters."""
+    return "".join(c for c in " ".join(text.split()) if c.isprintable())
+
+
+def provider(entry: dict) -> Provider:
+    """One entry of the providers file; ValueError, which never holds a value of env, when it is not valid."""
+    if not isinstance(entry, dict):
+        raise ValueError("an entry is not an object")
+    unknown = sorted(entry.keys() - set(Provider._fields))
+    if unknown:
+        raise ValueError(f"unknown field {unknown[0]}")
+    name, icon, command = entry.get("name"), entry.get("icon"), entry.get("command")
+    env, every, form = entry.get("env", {}), entry.get("every", PROVIDER_EVERY), entry.get("format")
+    for field, valid in (("name", isinstance(name, str) and plain(name)), ("icon", isinstance(icon, str) and icon),
+                         ("command", isinstance(command, list) and command and all(isinstance(c, str) for c in command)),
+                         ("env", isinstance(env, dict) and all(isinstance(v, str) for v in env.values())),
+                         ("every", type(every) in (int, float) and every > 0),
+                         ("format", isinstance(form, str) and form in FORMATS)):
+        if not valid:
+            raise ValueError(f"wrong or missing {field}")
+    return Provider(plain(name), icon, tuple(command), tuple(sorted(env.items())), every, form)
+
+
+def load_providers(path: Path) -> tuple:
+    """Every Provider of the file at path, none without a file; ValueError when others may read it or it is not valid."""
+    if not path.exists():
+        return ()
+    with path.open() as file:
+        if os.fstat(file.fileno()).st_mode & 0o077:
+            raise ValueError("not private, chmod 600 it")
+        try:
+            doc = json.load(file)
+            if not isinstance(doc, dict) or not isinstance(doc.get("providers"), list):
+                raise ValueError("no list of providers")
+            return tuple(provider(entry) for entry in doc["providers"])
+        except ValueError as e:
+            raise ValueError(f"not valid, {e}") from None
+
+
+def reset_time(value) -> Optional[float]:
+    """Epoch seconds from epoch seconds or ISO 8601; None for None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    return datetime.fromtimestamp(value, timezone.utc).timestamp()
+
+
+def quota_account(name: str, doc: dict, now: float) -> Account:
+    """The account called name from the "quota" format, read at now; limited when one of its windows is used up."""
+    windows = {"5h": (None, None), "weekly": (None, None)}
+    for w in doc["windows"]:
+        value = None if w["used"] is None else round(w["used"])
+        if w["window"] not in windows or value is not None and not 0 <= value <= 100:
+            raise ValueError(f"window {w['window']} with {w['used']} used")
+        windows[w["window"]] = value, reset_time(w.get("resets_at"))
+    (session, session_resets), (weekly, weekly_resets) = windows["5h"], windows["weekly"]
+    state = "limited" if 100 in (session, weekly) else "available"
+    return Account(name, state, session, session_resets, weekly, weekly_resets, None, None, now)
+
+
+def agy_account(name: str, doc: dict, now: float) -> Account:
+    """The account called name from `agy usage --json`: its group of models with most quota left, the soonest to renew
+    between equals. A disabled window has no use and no reset."""
+    def window(b: dict) -> dict:
+        if b.get("disabled"):
+            return {"window": b["window"], "used": None}
+        return {"window": b["window"], "used": (1 - b["remaining_fraction"]) * 100, "resets_at": b.get("reset_time")}
+
+    groups = [quota_account(name, {"windows": [window(b) for b in g["buckets"]]}, now) for g in doc["command"]["data"]["groups"]]
+    return min(groups, key=lambda a: (max(a.session or 0, a.weekly or 0), renews(a, now)))
+
+
+FORMATS = {"agy": agy_account, "quota": quota_account}
+
+
+def failed_quota(last: Quota, error: str) -> Quota:
+    """last as a failed account without numbers, and the error without any value of the provider's env."""
+    for value in sorted((v for _, v in last.provider.env if v), key=len, reverse=True):
+        error = error.replace(value, "***")
+    return last._replace(error=plain(error), account=last.account._replace(
+        state="failed", session=None, session_resets=None, weekly=None, weekly_resets=None))
+
+
+def read_quota(last: Quota) -> Quota:
+    """Run the provider's command and give its quota now; last without its numbers, and the error, when it fails."""
+    p = last.provider
+    try:
+        with subprocess.Popen(p.command, env={**os.environ, **dict(p.env)}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as run:
+            try:
+                out, err = run.communicate(timeout=PROVIDER_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                os.killpg(run.pid, signal.SIGKILL)
+                return failed_quota(last, f"no answer in {PROVIDER_TIMEOUT} s")
+    except (OSError, ValueError) as e:
+        return failed_quota(last, str(e))
+    if run.returncode:
+        said = err.decode(errors="replace").strip().splitlines()
+        return failed_quota(last, f"exit {run.returncode}" + (f": {said[-1]}" if said else ""))
+    try:
+        return Quota(p, FORMATS[p.format](p.name, json.loads(out), time.time()), None)
+    except (ValueError, LookupError, TypeError, AttributeError, OverflowError, OSError) as e:
+        return failed_quota(last, f"unexpected output, {type(e).__name__}: {e}")
+
+
+class Providers:
+    """The providers of the file at path and the last quota of each. poll() says which ones to read now and done() takes
+    what was read; neither runs a command."""
+
+    def __init__(self, path: Path):
+        self.path, self.problem, self.quotas, self.due, self.running = path, None, {}, {}, set()
+
+    def poll(self, now: float) -> list:
+        """Read the file again and give the last Quota of every provider whose turn it is and that is not being read."""
+        try:
+            listed, self.problem = load_providers(self.path), None
+        except (OSError, ValueError) as e:
+            listed, self.problem = (), f"{self.path.name}: {e}"
+        self.quotas = {p: self.quotas.get(p) or Quota(p, Account(p.name, "available", *[None] * 7), None) for p in listed}
+        self.due = {p: self.due.get(p, now) for p in listed}
+        turn = [p for p in self.quotas if self.due[p] <= now and p not in self.running]
+        self.due.update({p: now + p.every for p in turn})
+        self.running.update(turn)
+        return [self.quotas[p] for p in turn]
+
+    def done(self, quota: Quota) -> None:
+        """Keep quota, unless its provider left the file meanwhile."""
+        self.running.discard(quota.provider)
+        if quota.provider in self.quotas:
+            self.quotas[quota.provider] = quota
+
+
 class Meter:
     """Reads this machine's counters under root (/proc) and sys_root (/sys); read() gives the use since the reading before
     it."""
@@ -550,10 +722,11 @@ class Meter:
             load=load(self.text("loadavg")), cpu_temp=cpu_temperature(self.sys_root), top_cpu=top_cpu, top_ram=top_ram)
 
 
-def run(url: str, layout_path: Path) -> int:
+def run(url: str, layout_path: Path, providers_path: Path) -> int:
     """Show the panel until SIGINT or SIGTERM and return the exit code. Its size and spot are read from layout_path and
-    saved there when a button or a drag changes them. The window is a Wayland layer-shell surface on the top layer, the
-    one of the desktop's own panels: above every window and below a full-screen one."""
+    saved there when a button or a drag changes them; the other providers are those of providers_path. The window is a
+    Wayland layer-shell surface on the top layer, the one of the desktop's own panels: above every window and below a
+    full-screen one."""
     import gi
     gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
@@ -562,9 +735,9 @@ def run(url: str, layout_path: Path) -> int:
     from gi.repository import Gdk
     Gdk.set_allowed_backends("wayland")
     import cairo
-    from gi.repository import Gio, GLib, Gtk, GtkLayerShell, Pango, PangoCairo
+    from gi.repository import GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango, PangoCairo
 
-    pad, dot, knob = 10, 24, 14
+    pad, dot, knob, mark = 10, 24, 14, 12
     back, track = (24, 24, 37, 240), (49, 50, 68, 255)
     tones = {"fg": (205, 214, 244, 255), "mute": (127, 132, 156, 255), "live": (137, 180, 250, 255),
              "ok": (166, 227, 161, 255), "warn": (249, 226, 175, 255), "bad": (243, 139, 168, 255)}
@@ -592,6 +765,13 @@ def run(url: str, layout_path: Path) -> int:
         cr.close_path()
         cr.fill()
 
+    def load_icon(icon: str) -> cairo.ImageSurface:
+        """A built-in icon or an SVG or PNG file, at 4 times the size it is drawn at."""
+        data = ICONS[icon].encode() if icon in ICONS else Path(icon).expanduser().read_bytes()
+        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
+        return Gdk.cairo_surface_create_from_pixbuf(
+            GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, 4 * mark, 4 * mark, True, None), 1, None)
+
     class Panel(Gtk.Window):
         def __init__(self):
             super().__init__()
@@ -618,7 +798,7 @@ def run(url: str, layout_path: Path) -> int:
             self.size, self.at = (dot, dot), (0, 0)
             self.rows, self.buttons, self.reading, self.gpu, self.rotation = [], {}, None, None, None
             self.held, self.moving, self.hover, self.settling, self.asking = None, False, None, 0, False
-            self.meter = Meter()
+            self.meter, self.providers, self.icons = Meter(), Providers(providers_path), {"anthropic": load_icon("anthropic")}
             self.smi = Gio.Subprocess.new(["nvidia-smi", *GPU_QUERY], Gio.SubprocessFlags.STDOUT_PIPE)
             self.lines = Gio.DataInputStream.new(self.smi.get_stdout_pipe())
             self.lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self.read_gpu)
@@ -631,6 +811,8 @@ def run(url: str, layout_path: Path) -> int:
             GLib.timeout_add(SAMPLE_MS, self.sample)
             GLib.timeout_add(ACCOUNTS_MS, self.ask)
             self.ask()
+            GLib.timeout_add(SAMPLE_MS, self.poll)
+            self.poll()
 
         def width_of(self, text: str) -> int:
             self.text.set_text(text, -1)
@@ -675,6 +857,22 @@ def run(url: str, layout_path: Path) -> int:
             self.rotation = None if body is None else rotation(json.loads(body))
             return GLib.SOURCE_REMOVE
 
+        def poll(self) -> bool:
+            for last in self.providers.poll(time.time()):
+                threading.Thread(target=self.fetch_quota, args=(last,), daemon=True).start()
+            return GLib.SOURCE_CONTINUE
+
+        def fetch_quota(self, last: Quota) -> None:
+            """Runs in its own thread: loads the provider's icon the first time and reads its quota."""
+            icon = last.provider.icon
+            try:
+                if icon not in self.icons:
+                    self.icons[icon] = load_icon(icon)
+                quota = read_quota(last)
+            except (OSError, GLib.Error) as e:
+                quota = failed_quota(last, f"icon: {e.message if isinstance(e, GLib.Error) else e}")
+            GLib.idle_add(self.providers.done, quota)
+
         def sample(self) -> bool:
             self.reading = self.meter.read(self.gpu, self.saved.mode == "expanded")
             self.lay()
@@ -688,7 +886,8 @@ def run(url: str, layout_path: Path) -> int:
             if self.saved.mode == "collapsed":
                 self.rows, self.size = [], (dot, dot)
             else:
-                self.rows = panel(self.reading, self.rotation, time.time(), self.saved.mode)
+                self.rows = panel(self.reading, self.rotation, time.time(), self.saved.mode,
+                                  tuple(self.providers.quotas.values()), self.providers.problem)
                 widest = max(self.width_of("".join(c.text for c in row)) for row in self.rows
                              if not isinstance(row, Rule))
                 column, label = next((r.labels[-1] for r in self.rows if isinstance(r, Rule) and r.labels), (0, ""))
@@ -797,6 +996,8 @@ def run(url: str, layout_path: Path) -> int:
                 x = pad
                 for cell in row:
                     wide = self.paint_text(cr, cell.text, x, y, tones[cell.tone])
+                    if cell.icon in self.icons:
+                        self.paint_icon(cr, cell, x, y + (self.line - mark) / 2)
                     if cell.meter is not None:
                         self.paint_meter(cr, cell, x + 1, y + self.high - 3, wide - 2)
                     x += wide
@@ -810,6 +1011,20 @@ def run(url: str, layout_path: Path) -> int:
             cr.move_to(x, y)
             PangoCairo.show_layout(cr, self.text)
             return wide
+
+        def paint_icon(self, cr, cell: Cell, x: float, y: float) -> None:
+            """A PNG in its own colors; any other icon as a shape in the cell's tone."""
+            image = self.icons[cell.icon]
+            cr.save()
+            cr.translate(x + (mark - image.get_width() / 4) / 2, y + (mark - image.get_height() / 4) / 2)
+            cr.scale(1 / 4, 1 / 4)
+            if cell.icon.lower().endswith(".png"):
+                cr.set_source_surface(image, 0, 0)
+                cr.paint()
+            else:
+                ink(cr, tones[cell.tone])
+                cr.mask_surface(image, 0, 0)
+            cr.restore()
 
         def paint_meter(self, cr, cell: Cell, x: float, y: float, wide: float) -> None:
             ink(cr, track)
@@ -868,8 +1083,9 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="claude-rotate-overlay")
     ap.add_argument("--url", default=ACCOUNTS_URL)
     ap.add_argument("--layout", type=Path, default=LAYOUT_PATH)
+    ap.add_argument("--providers", type=Path, default=PROVIDERS_PATH)
     a = ap.parse_args(argv)
-    sys.exit(run(a.url, a.layout))
+    sys.exit(run(a.url, a.layout, a.providers))
 
 
 if __name__ == "__main__":
