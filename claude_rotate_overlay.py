@@ -671,6 +671,10 @@ class Providers:
         self.running.update(turn)
         return [self.quotas[p] for p in turn]
 
+    def refresh(self) -> None:
+        """Make every provider due at the next poll."""
+        self.due = dict.fromkeys(self.due, 0)
+
     def done(self, quota: Quota) -> None:
         """Keep quota, unless its provider left the file meanwhile."""
         self.running.discard(quota.provider)
@@ -966,6 +970,8 @@ def run(url: str, layout_path: Path, providers_path: Path) -> int:
             elif button == "refresh":
                 if button == self.button_at(event.x, event.y):
                     threading.Thread(target=self.refresh, daemon=True).start()
+                    self.providers.refresh()
+                    self.poll()
             elif button == self.button_at(event.x, event.y) and after(self.saved.mode, button) != self.saved.mode:
                 self.keep(self.saved._replace(mode=after(self.saved.mode, button)))
 

@@ -205,3 +205,17 @@ def test_no_expanded_row_with_providers_is_wider_than_64_characters():
     rows = texts(ov.panel(sample(), ov.rotation(ACCOUNTS), NOW, "expanded", (long, broken), "p" * 100))
     assert max(len(row) for row in rows if not isinstance(row, ov.Rule)) == 64
     assert "  ● a-provide… 100% 18:53  100% mo 15:53     –    –       2 min" in rows
+
+
+def test_the_refresh_button_makes_a_provider_due_before_its_turn(tmp_path):
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps({"providers": [{"name": "agy", "icon": "agy", "command": ["true"], "format": "agy"}]}))
+    path.chmod(0o600)
+    providers = ov.Providers(path)
+    providers.done(providers.poll(NOW)[0])
+    assert providers.poll(NOW + 10) == []
+
+    providers.refresh()
+
+    assert [q.provider.name for q in providers.poll(NOW + 10)] == ["agy"]
+    assert providers.poll(NOW + 12) == []
