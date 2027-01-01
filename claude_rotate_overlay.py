@@ -103,7 +103,6 @@ class Account(NamedTuple):
     scoped: Optional[int]
     token_expires: Optional[float]
     read_at: Optional[float]
-    limited_until: Optional[float] = None
 
 
 class Failed(NamedTuple):
@@ -238,13 +237,11 @@ def account(a: dict) -> Account:
     state = ("stopped" if a["state"] == "active" and a["limited_until"]
              else "expired" if a["state"] == "failed" and a["failed"]["login"] else a["state"])
     return Account(short(a["email"]), state, session.get("percent"), session.get("resets_at"), weekly.get("percent"),
-                   weekly.get("resets_at"), limits.get("weekly_scoped", {}).get("percent"), a["token_expires"], a["read_at"],
-                   a["limited_until"])
+                   weekly.get("resets_at"), limits.get("weekly_scoped", {}).get("percent"), a["token_expires"], a["read_at"])
 
 
 def rotation(doc: dict) -> Rotation:
-    """What the panel shows of the watcher's /api/accounts answer: every account that is not failed, the free ones first
-    in rotation order and then the limited ones by when their limit ends, soonest first,
+    """What the panel shows of the watcher's /api/accounts answer: every account that is not failed, in rotation order,
     the failed ones with their last reading, reason and next try, until when nothing serves when every account is
     limited, and the sessions of every config dir."""
     usable = [a for a in doc["accounts"] if a["state"] != "failed"]
@@ -252,7 +249,7 @@ def rotation(doc: dict) -> Rotation:
     serving = any(a["state"] == "available" or a["state"] == "active" and not a["limited_until"] for a in usable)
     waits = [a["limited_until"] for a in usable if a["limited_until"]]
     return Rotation(
-        accounts=tuple(sorted((account(a) for a in usable), key=lambda a: a.limited_until or 0)),
+        accounts=tuple(account(a) for a in usable),
         stopped_until=None if serving or not waits else min(waits),
         failed=tuple(Failed(account(a), a["failed"]["reason"], a["failed"]["retry"]) for a in failed),
         sessions=tuple(Session(s["title"], s["status"]) for d in doc["dirs"] for s in d["sessions"]))
@@ -384,22 +381,32 @@ def account_row(a: Account, wide: int, now: float, detail: bool) -> tuple:
                   Cell(f"    {token.ljust(5)}  {ago(a.read_at, now).rjust(6)}", "mute"))
 
 
+def renews(a: Account, now: float) -> tuple:
+    """When the account's quota renews, by both windows: the weekly reset when the week is used up, else the 5-hour
+    reset, then the weekly reset; 0 for a window with no reset ahead, so a fresh window comes first."""
+    ahead = lambda ts: ts if ts and ts > now else 0  # noqa: E731
+    first = a.weekly_resets if (a.weekly or 0) >= 100 else a.session_resets
+    return ahead(first), ahead(a.weekly_resets)
+
+
 def account_rows(rot: Rotation, now: float, detail: bool) -> list:
-    """The Rule naming the columns and one row per account with its 5-hour and weekly use and when each resets, the
-    failed accounts last with their last reading (the limits belong to the email, with or without a licence). With
-    detail a row also has the model's weekly use, when the token expires and how long ago the account was read, and
-    every failed account has a second row with its reason and next try."""
-    shown = list(rot.accounts) + [f.account for f in rot.failed]
+    """The Rule naming the columns and one row per account with its 5-hour and weekly use and when each resets, failed
+    ones included with their last reading (the limits belong to the email, with or without a licence), all by when
+    their quota renews, soonest first. With detail a row also has the model's weekly use, when the token expires and
+    how long ago the account was read, and every failed account has a second row with its reason and next try."""
+    why = {f.account: f for f in rot.failed}
+    shown = sorted(list(rot.accounts) + list(why), key=lambda a: renews(a, now))
     wide = max((len(a.name) for a in shown), default=0)
     if detail:
         wide = min(max(wide, NAME_WIDE[0]), NAME_WIDE[1])
     labels = ((wide + 3, "5h"), (wide + 15, "week")) if shown else ()
     if detail and labels:
         labels = ((2, "accounts"),) + labels + ((wide + 30, "model"), (wide + 38, "token"), (wide + 45, "read"))
-    rows = [Rule(labels)] + [account_row(a, wide, now, detail) for a in rot.accounts]
-    for f in rot.failed:
-        rows.append(account_row(f.account, wide, now, detail))
-        if detail:
+    rows = [Rule(labels)]
+    for a in shown:
+        rows.append(account_row(a, wide, now, detail))
+        f = why.get(a)
+        if f and detail:
             tail = f"  retry {clock(f.retry)}" if f.retry else ""
             room = WIDE - 2 - len(tail)
             reason = cut(f"login expired: {f.reason}" if f.account.state == "expired" else f.reason, room)

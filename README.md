@@ -246,15 +246,15 @@ The reading feeds the rotation. A 401 or 403 (for example `oauth_not_allowed_for
 ```
 CPU  7 RAM 79 SWP 54 GPU  1 IO  0
 ───────── 5h ──────── week ──  ▢ ▁
-● social  46% 03:09   56% sa 23:59
-○ juanma   0% –      100% 01:59
+× amv     99% 01:10   61% 23:00
 ○ pm     100% 01:39   27% sa 12:59
+○ juanma   0% –      100% 01:59
 ○ hello  100% 02:20   25% su 23:00
-× amv · lucia
+● social  46% 03:09   56% sa 23:59
 ```
 
 - the machine, in percent: CPU, RAM and swap in use, GPU use (one `nvidia-smi` kept running, one line every 2 seconds) and IO, which is the share of the last 10 seconds some task waited on a disk (`/proc/pressure/io`);
-- one row per account that is not failed, the free ones first in rotation order and then the limited ones by when their limit ends, soonest first: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
+- one row per account, failed ones included (the limits belong to the email, with or without a licence), ordered by when its quota renews, soonest first, by both windows: the weekly reset when the week is used up, else the 5-hour reset, and between equals the weekly reset (a window with no reset ahead counts as now): its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
 - `×` names the failed accounts and an amber `!` the ones whose login expired (the refresh token was refused, the tokens are gone or the API answered 401), which only a new `claude-rotate login` and `enroll` bring back; and `NO ACCOUNT until HH:MM` appears when every account is limited.
 
 **Expanded** shows much more, in four blocks:
