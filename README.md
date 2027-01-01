@@ -254,7 +254,7 @@ CPU  7 RAM 79 SWP 54 GPU  1 IO  0
 ```
 
 - the machine, in percent: CPU, RAM and swap in use, GPU use (one `nvidia-smi` kept running, one line every 2 seconds) and IO, which is the share of the last 10 seconds some task waited on a disk (`/proc/pressure/io`);
-- one row per account that is not failed, in rotation order: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
+- one row per account that is not failed, the free ones first in rotation order and then the limited ones by when their limit ends, soonest first: its 5-hour use and when that window resets, its weekly use and when that resets (the hour within a day, the weekday and hour beyond it, a dash when no reset lies ahead or the limit was never read). The dot is green on the account that is serving, blue on a free one, a grey ring on a limited one and red on a serving one that is limited;
 - `×` names the failed accounts and an amber `!` the ones whose login expired (the refresh token was refused, the tokens are gone or the API answered 401), which only a new `claude-rotate login` and `enroll` bring back; and `NO ACCOUNT until HH:MM` appears when every account is limited.
 
 **Expanded** shows much more, in four blocks:

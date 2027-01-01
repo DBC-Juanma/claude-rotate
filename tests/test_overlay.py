@@ -111,11 +111,11 @@ def texts(rows):
     return [row if isinstance(row, ov.Rule) else "".join(c.text for c in row) for row in rows]
 
 
-def test_rotation_keeps_every_usable_account_in_order_and_the_failed_ones_with_their_last_reading():
+def test_rotation_puts_the_free_accounts_first_then_the_limited_ones_by_when_their_limit_ends_and_the_failed_last():
     assert ov.rotation(ACCOUNTS) == ov.Rotation(
         accounts=(ov.Account("b", "active", 40, RESET_5H, 55, NOW + 4 * 86400, 27, NOW + 7200, NOW - 190),
-                  ov.Account("c", "limited", 100, NOW + 7200, 16, NOW + 2 * 86400, None, NOW + 5400, NOW - 1325),
-                  ov.Account("d", "limited", 34, None, 100, NOW + 3600, None, None, None)),
+                  ov.Account("d", "limited", 34, None, 100, NOW + 3600, None, None, None, NOW + 3600),
+                  ov.Account("c", "limited", 100, NOW + 7200, 16, NOW + 2 * 86400, None, NOW + 5400, NOW - 1325, NOW + 7200)),
         stopped_until=None,
         failed=(ov.Failed(ov.Account("a", "failed", 0, NOW - 60, 100, NOW + 30000, None, NOW + 3000, NOW - 4000), REFUSED, NOW + 1200),),
         sessions=(ov.Session("one", "busy"), ov.Session("two", "idle"), ov.Session("three", "shell"),
@@ -124,7 +124,7 @@ def test_rotation_keeps_every_usable_account_in_order_and_the_failed_ones_with_t
 
 def test_rotation_with_every_account_limited_says_until_when_nothing_serves():
     got = ov.rotation(accounts(b={"limited_until": NOW + 9000}))
-    assert (got.accounts[0].state, got.stopped_until) == ("stopped", NOW + 3600)
+    assert ([a.name for a in got.accounts], got.accounts[-1].state, got.stopped_until) == (["d", "c", "b"], "stopped", NOW + 3600)
 
 
 def test_rotation_with_nobody_logged_in_and_an_account_free_is_not_stopped():
@@ -138,8 +138,8 @@ def test_panel_has_the_machine_a_rule_with_the_column_names_and_one_row_per_acco
         "CPU 59 RAM 86 SWP 59 GPU  1 IO  3",
         ov.Rule(((4, "5h"), (16, "week"))),
         "● b  40% 18:53   55% sa 15:53",
-        "○ c 100% 17:53   16% th 15:53",
         "○ d  34% –      100% 16:53",
+        "○ c 100% 17:53   16% th 15:53",
         "× a   0% –      100% 00:13",
     ]
     assert rows[0] == (ov.Cell("CPU", "mute"), ov.Cell(" 59", "fg", 59), ov.Cell(" RAM", "mute"), ov.Cell(" 86", "warn", 86),
@@ -147,7 +147,7 @@ def test_panel_has_the_machine_a_rule_with_the_column_names_and_one_row_per_acco
                        ov.Cell(" IO", "mute"), ov.Cell("  3", "fg", 3))
     assert rows[2] == (ov.Cell("● ", "ok"), ov.Cell("b ", "fg"), ov.Cell(" 40%", "fg", 40), ov.Cell(" 18:53  ", "mute"),
                        ov.Cell(" 55%", "fg", 55), ov.Cell(" sa 15:53", "mute"))
-    assert rows[3][:3] == (ov.Cell("○ ", "mute"), ov.Cell("c ", "mute"), ov.Cell("100%", "bad", 100))
+    assert rows[4][:3] == (ov.Cell("○ ", "mute"), ov.Cell("c ", "mute"), ov.Cell("100%", "bad", 100))
     assert rows[5] == (ov.Cell("× ", "bad"), ov.Cell("a ", "mute"), ov.Cell("  0%", "fg", 0), ov.Cell(" –      ", "mute"),
                        ov.Cell("100%", "bad", 100), ov.Cell(" 00:13", "mute"))
 
@@ -177,7 +177,7 @@ def test_panel_with_every_account_limited():
     doc = accounts(b={"limited_until": NOW + 9000, "limits": [{"kind": "session", "percent": 100, "resets_at": NOW + 9000},
                                                               {"kind": "weekly_all", "percent": 91, "resets_at": NOW + 86400}]})
     rows = ov.panel(sample(), ov.rotation(doc), NOW)
-    assert rows[2] == (ov.Cell("● ", "bad"), ov.Cell("b ", "bad"), ov.Cell("100%", "bad", 100), ov.Cell(" 18:23  ", "mute"),
+    assert rows[4] == (ov.Cell("● ", "bad"), ov.Cell("b ", "bad"), ov.Cell("100%", "bad", 100), ov.Cell(" 18:23  ", "mute"),
                        ov.Cell(" 91%", "bad", 91), ov.Cell(" we 15:53", "mute"))
     assert texts(rows[5:]) == ["× a   0% –      100% 00:13", "NO ACCOUNT until 16:53"]
 
@@ -394,8 +394,8 @@ def test_the_expanded_panel_has_the_machine_the_heaviest_processes_the_accounts_
         "                                  a-process-with-a-lon…   0.3 GB",
         ov.Rule(((2, "accounts"), (11, "5h"), (23, "week"), (38, "model"), (46, "token"), (53, "read"))),
         "● b         40% 18:53   55% sa 15:53   27%    17:53   3 min",
-        "○ c        100% 17:53   16% th 15:53     –    17:23  22 min",
         "○ d         34% –      100% 16:53        –    –           –",
+        "○ c        100% 17:53   16% th 15:53     –    17:23  22 min",
         "× a          0% –      100% 00:13        –    16:43     1 h",
         "  HTTP 403 oauth_not_allowed_for_organization: OAu…  retry 16:13",
         ov.Rule(((2, "sessions"),)),

@@ -103,6 +103,7 @@ class Account(NamedTuple):
     scoped: Optional[int]
     token_expires: Optional[float]
     read_at: Optional[float]
+    limited_until: Optional[float] = None
 
 
 class Failed(NamedTuple):
@@ -237,11 +238,13 @@ def account(a: dict) -> Account:
     state = ("stopped" if a["state"] == "active" and a["limited_until"]
              else "expired" if a["state"] == "failed" and a["failed"]["login"] else a["state"])
     return Account(short(a["email"]), state, session.get("percent"), session.get("resets_at"), weekly.get("percent"),
-                   weekly.get("resets_at"), limits.get("weekly_scoped", {}).get("percent"), a["token_expires"], a["read_at"])
+                   weekly.get("resets_at"), limits.get("weekly_scoped", {}).get("percent"), a["token_expires"], a["read_at"],
+                   a["limited_until"])
 
 
 def rotation(doc: dict) -> Rotation:
-    """What the panel shows of the watcher's /api/accounts answer: every account that is not failed, in rotation order,
+    """What the panel shows of the watcher's /api/accounts answer: every account that is not failed, the free ones first
+    in rotation order and then the limited ones by when their limit ends, soonest first,
     the failed ones with their last reading, reason and next try, until when nothing serves when every account is
     limited, and the sessions of every config dir."""
     usable = [a for a in doc["accounts"] if a["state"] != "failed"]
@@ -249,7 +252,7 @@ def rotation(doc: dict) -> Rotation:
     serving = any(a["state"] == "available" or a["state"] == "active" and not a["limited_until"] for a in usable)
     waits = [a["limited_until"] for a in usable if a["limited_until"]]
     return Rotation(
-        accounts=tuple(account(a) for a in usable),
+        accounts=tuple(sorted((account(a) for a in usable), key=lambda a: a.limited_until or 0)),
         stopped_until=None if serving or not waits else min(waits),
         failed=tuple(Failed(account(a), a["failed"]["reason"], a["failed"]["retry"]) for a in failed),
         sessions=tuple(Session(s["title"], s["status"]) for d in doc["dirs"] for s in d["sessions"]))
