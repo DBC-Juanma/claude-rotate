@@ -391,11 +391,11 @@ def renews(a: Account, now: float) -> tuple:
 
 def account_rows(rot: Rotation, now: float, detail: bool) -> list:
     """The Rule naming the columns and one row per account with its 5-hour and weekly use and when each resets, failed
-    ones included with their last reading (the limits belong to the email, with or without a licence), all by when
-    their quota renews, soonest first. With detail a row also has the model's weekly use, when the token expires and
+    ones included with their last reading (the limits belong to the email, with or without a licence): the active
+    accounts first, then the rest by when their quota renews, soonest first. With detail a row also has the model's weekly use, when the token expires and
     how long ago the account was read, and every failed account has a second row with its reason and next try."""
     why = {f.account: f for f in rot.failed}
-    shown = sorted(list(rot.accounts) + list(why), key=lambda a: renews(a, now))
+    shown = sorted(list(rot.accounts) + list(why), key=lambda a: (a.state not in ("active", "stopped"), renews(a, now)))
     wide = max((len(a.name) for a in shown), default=0)
     if detail:
         wide = min(max(wide, NAME_WIDE[0]), NAME_WIDE[1])
