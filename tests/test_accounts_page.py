@@ -341,6 +341,16 @@ def test_a_licence_given_back_during_the_wait_of_a_rate_limit_is_seen_within_5_m
     assert api.sent("usage", "acc-b") == [30]
 
 
+def test_an_account_refused_although_it_has_a_licence_is_asked_every_5_minutes_and_does_not_hold_back_the_others(world):
+    ctx, _, prober, api = reading_world(world, a=(SEAT, http_error(403, ORG_403)), b=(SEAT_B, USAGE))
+    idle(ctx)
+
+    rounds(ctx, prober, *range(0, 700, 10))
+
+    assert api.sent("usage", "acc-a") == [10, 310, 610]
+    assert len(api.sent("usage", "acc-b")) == 3
+
+
 def test_an_expired_token_is_not_sent(world):
     ctx, _, prober, api = reading_world(world)
     at(ctx, 3600)

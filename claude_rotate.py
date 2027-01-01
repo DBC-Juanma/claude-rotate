@@ -1889,11 +1889,11 @@ class Prober:
             self.back_off(email, endpoint, f"{type(e).__name__} {e}"[:240], None, now, asked)
             return
         if endpoint == "profile":
-            held = (self.reading(email)["retry"] or 0) > now
+            was, held = self.reading(email)["seat"], (self.reading(email)["retry"] or 0) > now
             self.note(email, seat=seat, profile_at=now, **({} if held else {"error": None, "error_at": None, "retry": None, "backoff": None}))
             if held:
                 self.recover(email, token)
-            elif seat != "unassigned" and is_dead(load_state(ctx), email):
+            elif was == "unassigned" != seat and is_dead(load_state(ctx), email):
                 self.note(email, next=now, asked_at=None)
             return
         self.note(email, limits=limits, read_at=now, next=next_read(limits, now), error=None, error_at=None, retry=None,
